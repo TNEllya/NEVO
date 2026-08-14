@@ -646,8 +646,14 @@
         MediaState.videoStream = await navigator.mediaDevices.getUserMedia(constraints);
         MediaState._videoStreamOwned = true;
       }
-      const vw = width || 640, vh = height || 480, vf = fps || 30;
-      const codec = pickVideoCodec(vw, vh, vf);
+      // 用实际轨道尺寸配置编码器：ideal 约束下浏览器可能给出不同分辨率，
+      // 编码器 configure 尺寸与输入帧不符会直接报错（零帧发送的根因）
+      const vTrack = MediaState.videoStream.getVideoTracks()[0];
+      const vSettings = vTrack ? vTrack.getSettings() : {};
+      let vw = vSettings.width || width || 640;
+      let vh = vSettings.height || height || 480;
+      let vf = Math.round(vSettings.frameRate) || fps || 30;
+      let codec = pickVideoCodec(vw, vh, vf);
 
       // WebCodecs 视频编码器
       if (typeof VideoEncoder !== 'undefined') {
@@ -706,7 +712,7 @@
     const videoTrack = MediaState.videoStream.getVideoTracks()[0];
     if (!videoTrack) return;
 
-    // 使用 MediaStreamTrackProcessor（如果可用）
+        // 使用 MediaStreamTrackProcessor（如果可用）
     if (typeof MediaStreamTrackProcessor !== 'undefined') {
       const processor = new MediaStreamTrackProcessor({ track: videoTrack });
       const reader = processor.readable.getReader();
@@ -716,6 +722,19 @@
           if (done) break;
           if (MediaState.videoEncoder && MediaState.videoEncoder.state === 'configured') {
             try {
+              // 窗口/设备尺寸变化时重建编码器配置（WebCodecs 要求
+              // configure 尺寸与输入帧一致，否则编码报错零帧输出）
+              if (frame.codedWidth && (frame.codedWidth !== vw || frame.codedHeight !== vh)) {
+                vw = frame.codedWidth; vh = frame.codedHeight;
+                codec = pickVideoCodec(vw, vh, vf);
+                MediaState.videoEncoder.configure({
+                  codec,
+                  width: vw,
+                  height: vh,
+                  bitrate: CODEC_CONFIG.video.bitrate,
+                  framerate: vf,
+                });
+              }
               // 关键帧间隔控制
               const keyFrame = (MediaState._videoFrameCount || 0) % 30 === 0;
               MediaState.videoEncoder.encode(frame, { keyFrame });
@@ -924,8 +943,27 @@
       return;
     }
 
-    // 原有 1v1 通话路径
-    if (!MediaState.videoDecoder || MediaState.videoDecoder.state !== 'configured') return;
+    // 原有 1v1 通话路径：解码器错误后重建（等待关键帧），
+    // 未就绪时丢弃 delta 帧避免损坏新解码器
+    if (MediaState.videoDecoder && MediaState.videoDecoder.state === 'closed') {
+      try { MediaState.videoDecoder.close(); } catch (_) {}
+      MediaState.videoDecoder = null;
+    }
+    if (!MediaState.videoDecoder || MediaState.videoDecoder.state !== 'configured') {
+      if (!data.keyframe) return;
+      try {
+        const codec = pickVideoCodec(data.width || 640, data.height || 480, data.fps || 30);
+        MediaState.videoDecoder = new VideoDecoder({
+          output: (frame) => renderRemoteVideoFrame(frame),
+          error: (e) => console.error('[MEDIA] VideoDecoder error:', e),
+        });
+        MediaState.videoDecoder.configure({
+          codec,
+          width: data.width || 640,
+          height: data.height || 480,
+        });
+      } catch (e) { return; }
+    }
     try {
       const chunk = new EncodedVideoChunk({
         type: data.keyframe ? 'key' : 'delta',
@@ -1038,6 +1076,17 @@
     if (!senderId) return;
     const target = ensureShareTarget(senderId);
     if (!target) return;
+    // 解码器错误后（closed）丢弃并等待下一个关键帧重建：
+    // 解码失败会使解码器进入 closed 状态，之后所有帧（含关键帧）都无法恢复
+    if (target.decoder && target.decoder.state === 'closed') {
+      try { target.decoder.close(); } catch (_) {}
+      target.decoder = null;
+    }
+    // 首次解码必须从关键帧开始：首帧为 delta 时没有参考帧，解码必然失败
+    // 并损坏解码器（中途加入共享 / 首个关键帧丢失的场景）
+    if (!target.decoder && !data.keyframe) {
+      return;
+    }
     // 惰性创建解码器：按发送方分辨率/帧率推断 codec（与发送端同一规则）
     if (!target.decoder) {
       const codec = pickVideoCodec(data.width || 640, data.height || 480, data.fps || 15);
@@ -1189,8 +1238,15 @@
       // 若在循环启动后才置位，循环立即退出导致一帧都不发送
       MediaState.screenActive = true;
 
+      // 用实际轨道尺寸配置编码器：getDisplayMedia 实际分辨率可能与
+      // ideal 请求不同（窗口/显示器），configure 与输入帧不符会编码报错
+      const sTrack = MediaState.screenStream.getVideoTracks()[0];
+      const sSettings = sTrack ? sTrack.getSettings() : {};
+      let sw = sSettings.width || 1920;
+      let sh = sSettings.height || 1080;
+      let sf = Math.round(sSettings.frameRate) || 15;
+
       if (typeof VideoEncoder !== 'undefined') {
-        const sw = 1920, sh = 1080, sf = 15;
         MediaState.screenEncoder = new VideoEncoder({
           output: (chunk, metadata) => {
             const buf = new ArrayBuffer(chunk.byteLength);
@@ -1223,6 +1279,18 @@
               if (done) break;
               if (MediaState.screenEncoder && MediaState.screenEncoder.state === 'configured') {
                 try {
+                  // 窗口尺寸变化时重建编码器配置（WebCodecs 要求
+                  // configure 尺寸与输入帧一致，否则编码报错零帧输出）
+                  if (frame.codedWidth && (frame.codedWidth !== sw || frame.codedHeight !== sh)) {
+                    sw = frame.codedWidth; sh = frame.codedHeight;
+                    MediaState.screenEncoder.configure({
+                      codec: pickVideoCodec(sw, sh, sf),
+                      width: sw,
+                      height: sh,
+                      bitrate: 2000000,
+                      framerate: sf,
+                    });
+                  }
                   const keyFrame = (MediaState._screenFrameCount || 0) % 30 === 0;
                   MediaState.screenEncoder.encode(frame, { keyFrame });
                   MediaState._screenFrameCount = (MediaState._screenFrameCount || 0) + 1;
