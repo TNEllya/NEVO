@@ -142,7 +142,9 @@ function t(cond, msg) { if (cond) { pass++; } else { fail++; console.error('  FA
         return { assets: [{ name: 'latest.json', browser_download_url: `${base}/manifest.json` }] };
       }
       if (kind === 'manifest') {
-        const res = await U.httpGet(url, {}, 2000);
+        // 直链流程：把 GitHub latest/download 直链映射到本地测试服务器清单
+        const testUrl = url.includes('/latest/download/') ? `${base}/manifest.json` : url;
+        const res = await U.httpGet(testUrl, {}, 2000);
         return new Promise((resolve, reject) => {
           let b = ''; res.setEncoding('utf-8');
           res.on('data', (c) => { b += c; });

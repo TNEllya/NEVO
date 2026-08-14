@@ -154,6 +154,15 @@ function githubApiLatestUrl() {
   return `https://api.github.com/repos/${CFG.owner}/${CFG.repo}/releases/latest`;
 }
 
+/**
+ * GitHub 固定直链：releases/latest/download/<asset> 始终重定向到最新 release 的资产。
+ * 不依赖 api.github.com（匿名 API 有 60 次/小时/IP 的速率限制，共享出口 IP 下
+ * 极易触发 HTTP 403），主源与镜像均支持该路径。
+ */
+function latestDownloadUrl() {
+  return `https://github.com/${CFG.owner}/${CFG.repo}/releases/latest/download/${CFG.assetName}`;
+}
+
 function proxyGithubUrl(url, prefix) {
   const p = prefix || CFG.mirrorPrefixes[0];
   if (/^https:\/\/(ghproxy|gh-proxy|ghfast|gh\.proxy)/.test(url)) return url;
@@ -756,53 +765,76 @@ class UpdateEngine {
       await this._setState('checking');
       const errors = [];
 
-      // 1) 主源 API（404 = 无 release → 无更新）
-      let assetUrl = null;
-      let tagName = '';
+      // 1) 首选：GitHub 固定直链 releases/latest/download/latest.json（主源+镜像）。
+      //    不调用 api.github.com，规避匿名 API 速率限制（共享出口 IP 下常见 HTTP 403）。
+      let manifestText = null;
+      let source = '';
       try {
-        const apiData = await this._fetch('api', githubApiLatestUrl(), { timeoutMs: CFG.timeoutMs });
-        const asset = (apiData.assets || []).find((a) => a.name === CFG.assetName);
-        tagName = apiData.tag_name || '';
-        assetUrl = asset ? asset.browser_download_url : null;
-        if (!assetUrl) {
-          this._log('no_update', { target_version: (tagName || '').replace(/^[vV]/, ''), reason: 'asset_missing' });
-          await this._setState('idle');
-          return null;
-        }
+        const r = await this._fetchManifestMulti(latestDownloadUrl(), errors);
+        manifestText = r.text;
+        source = r.source;
       } catch (err) {
-        if (err.message === 'HTTP 404') {
-          this._log('no_update', { reason: 'no_release' });
-          await this._setState('idle');
-          return null;
-        }
-        errors.push(`github api: ${err.message}`);
-        // 主源 API 失败：尝试镜像 API
-        for (let i = 0; i < CFG.mirrorPrefixes.length; i++) {
-          const prefix = CFG.mirrorPrefixes[i];
-          try {
-            const apiData = await this._fetch('api', githubApiLatestUrl(), { timeoutMs: CFG.timeoutMs, isMirror: true, mirrorPrefix: prefix });
-            const asset = (apiData.assets || []).find((a) => a.name === CFG.assetName);
-            tagName = apiData.tag_name || '';
-            assetUrl = asset ? asset.browser_download_url : null;
-            if (assetUrl) break;
-          } catch (e) {
-            errors.push(`mirror api: ${e.message}`);
+        errors.push('direct: ' + err.message);
+      }
+
+      // 2) 直链全失败（如无 release 时 404）：回退 GitHub API 流程
+      if (manifestText === null) {
+        let assetUrl = null;
+        let tagName = '';
+        try {
+          const apiData = await this._fetch('api', githubApiLatestUrl(), { timeoutMs: CFG.timeoutMs });
+          const asset = (apiData.assets || []).find((a) => a.name === CFG.assetName);
+          tagName = apiData.tag_name || '';
+          assetUrl = asset ? asset.browser_download_url : null;
+          if (!assetUrl) {
+            this._log('no_update', { target_version: (tagName || '').replace(/^[vV]/, ''), reason: 'asset_missing' });
+            await this._setState('idle');
+            return null;
+          }
+        } catch (err) {
+          if (err.message === 'HTTP 404') {
+            this._log('no_update', { reason: 'no_release' });
+            await this._setState('idle');
+            return null;
+          }
+          errors.push(`github api: ${err.message}`);
+          // 主源 API 失败：尝试镜像 API
+          for (let i = 0; i < CFG.mirrorPrefixes.length; i++) {
+            const prefix = CFG.mirrorPrefixes[i];
+            try {
+              const apiData = await this._fetch('api', githubApiLatestUrl(), { timeoutMs: CFG.timeoutMs, isMirror: true, mirrorPrefix: prefix });
+              const asset = (apiData.assets || []).find((a) => a.name === CFG.assetName);
+              tagName = apiData.tag_name || '';
+              assetUrl = asset ? asset.browser_download_url : null;
+              if (assetUrl) break;
+            } catch (e) {
+              errors.push(`mirror api: ${e.message}`);
+            }
+          }
+          if (!assetUrl) {
+            this._log('check_error', { error: errors.join(' | '), result: 'failed' });
+            await this._setState('error');
+            throw new Error(errors.join(' | '));
           }
         }
-        if (!assetUrl) {
+
+        // 3) 由 assetUrl 下载清单（主源+镜像多线路）
+        try {
+          const r = await this._fetchManifestMulti(assetUrl, errors);
+          manifestText = r.text;
+          source = r.source;
+        } catch (err) {
           this._log('check_error', { error: errors.join(' | '), result: 'failed' });
           await this._setState('error');
           throw new Error(errors.join(' | '));
         }
       }
 
-      // 2) 多源清单下载：主源直连 + 各镜像，复用同一 assetUrl
-      const { text, source } = await this._fetchManifestMulti(assetUrl, errors);
+      // 4) 解析并校验清单（签名强制，失败即拒绝后续下载）
       let manifest;
       try {
-        manifest = parseManifest(text);
+        manifest = parseManifest(manifestText);
       } catch (err) {
-        // 清单被拒绝（签名验证失败 / 缺 sha256 / 结构非法）→ 进入 error，拒绝后续下载
         this._log('check_error', { error: 'manifest rejected: ' + err.message, result: 'failed' });
         await this._setState('error');
         throw new Error('manifest rejected: ' + err.message);
@@ -823,13 +855,16 @@ class UpdateEngine {
     }
   }
 
-  /** 依次从主源与各镜像下载清单，首个成功即返回。 */
-  async _fetchManifestMulti(assetUrl, errors) {
+  /**
+   * 依次从主源与各镜像下载清单，首个成功即返回。
+   * 全部失败时抛错（错误详情已追加到 errors），由调用方决定状态流转。
+   */
+  async _fetchManifestMulti(url, errors) {
     const candidates = [
-      { name: 'github', url: assetUrl },
+      { name: 'github', url },
     ];
     for (let i = 0; i < CFG.mirrorPrefixes.length; i++) {
-      candidates.push({ name: `mirror${i + 1}`, url: proxyGithubUrl(assetUrl, CFG.mirrorPrefixes[i]) });
+      candidates.push({ name: `mirror${i + 1}`, url: proxyGithubUrl(url, CFG.mirrorPrefixes[i]) });
     }
     for (const c of candidates) {
       try {
@@ -839,7 +874,6 @@ class UpdateEngine {
         errors.push(`${c.name}: ${err.message}`);
       }
     }
-    await this._setState('error');
     throw new Error(errors.join(' | '));
   }
 
@@ -1185,7 +1219,7 @@ function buildApplyCmd(pid, appExe, applyJsPath) {
 
 module.exports = {
   CFG, parseVersion, isNewerVersion,
-  githubApiLatestUrl, proxyGithubUrl, parseManifest, decideMode,
+  githubApiLatestUrl, latestDownloadUrl, proxyGithubUrl, parseManifest, decideMode,
   getUpdateDir, getLogPath, logUpdateEvent, readUpdateLog,
   computeRetryDelays, sleep, httpGet, sha256File, downloadWithResume,
   downloadWithRoutes,

@@ -148,10 +148,10 @@ engine.onState((oldS, newS) => states.push(newS));
   const info4 = await e4.checkForUpdates();
   t(info4 && info4.version === 'BETA0.0.2', 'multi-round check finds update');
   const apiCalls = calls.filter((c) => c.kind === 'api');
-  t(apiCalls.length === 1, 'mirror rounds do not re-call API (only github round calls API)');
+  t(apiCalls.length === 0, 'direct latest/download flow does not call GitHub API (avoids rate limit 403)');
   const manifestCalls = calls.filter((c) => c.kind === 'manifest');
   t(manifestCalls.length === 1, 'first manifest success stops further rounds');
-  t(manifestCalls[0].url === 'https://github.com/TNEllya/NEVO/releases/download/BETA0.0.2/latest.json', 'github manifest uses assetUrl directly');
+  t(manifestCalls[0].url === U.latestDownloadUrl(), 'github manifest uses latest/download direct URL');
 
   // --- 主源清单失败时镜像可兜底 ---
   const calls2 = [];
