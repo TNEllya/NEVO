@@ -672,6 +672,10 @@
           framerate: vf,
         });
 
+        // 先置 active 再启动帧读取循环：readLoop 首次 while 检查依赖该标志，
+        // 若在循环启动后才置位，循环立即退出导致视频一帧都不发送
+        MediaState.videoActive = true;
+
         // 使用 VideoTrackReader 提取帧（或用 requestVideoFrameCallback）
         startVideoFrameLoop();
       }
@@ -689,9 +693,10 @@
         });
       }
 
-      MediaState.videoActive = true;
       console.log('[MEDIA] Video engine started', { codec, width: vw, height: vh, fps: vf });
     } catch (e) {
+      // 失败时重置标志，避免"再次点击无法启动"
+      MediaState.videoActive = false;
       console.error('[MEDIA] Failed to start video:', e);
       throw e;
     }
@@ -1180,6 +1185,10 @@
         audio: true, // 允许用户在源选择器中勾选"共享音频"（应用音频随画面一起共享）
       });
 
+      // 先置 active 再启动帧读取循环：readLoop 首次 while 检查依赖该标志，
+      // 若在循环启动后才置位，循环立即退出导致一帧都不发送
+      MediaState.screenActive = true;
+
       if (typeof VideoEncoder !== 'undefined') {
         const sw = 1920, sh = 1080, sf = 15;
         MediaState.screenEncoder = new VideoEncoder({
@@ -1239,9 +1248,10 @@
         await startAudioShareStream(MediaState.screenStream);
       }
 
-      MediaState.screenActive = true;
       console.log('[MEDIA] Screen share started');
     } catch (e) {
+      // 失败时重置标志，避免"再次点击无法启动"
+      MediaState.screenActive = false;
       console.error('[MEDIA] Failed to start screen share:', e);
       throw e;
     }
@@ -1393,23 +1403,27 @@
           }
           process(inputs) {
             const input = inputs[0];
-            if (input && input.length >= 2) {
-              let got = false;
-              for (let ch = 0; ch < 2; ch++) {
-                const src = input[ch];
-                if (!src || !src.length) continue;
-                got = true;
-                const merged = new Float32Array(this._pending[ch].length + src.length);
-                merged.set(this._pending[ch]);
-                merged.set(src, this._pending[ch].length);
-                this._pending[ch] = merged;
-              }
-              if (got && this._pending[0].length >= 1920) {
-                const out0 = this._pending[0].slice(0, 1920);
-                const out1 = this._pending[1].slice(0, 1920);
-                this._pending[0] = this._pending[0].slice(1920);
-                this._pending[1] = this._pending[1].slice(1920);
-                this.port.postMessage({ ch0: out0, ch1: out1 }, [out0.buffer, out1.buffer]);
+            if (input && input.length) {
+              // 支持 mono（1 通道）与 stereo（2 通道）源：
+              // 共享音频统一按立体声编码，mono 源复制为双通道
+              const ch0 = input[0];
+              const ch1 = input.length >= 2 ? input[1] : input[0];
+              if (ch0 && ch0.length && ch1 && ch1.length) {
+                const merged0 = new Float32Array(this._pending[0].length + ch0.length);
+                merged0.set(this._pending[0]);
+                merged0.set(ch0, this._pending[0].length);
+                this._pending[0] = merged0;
+                const merged1 = new Float32Array(this._pending[1].length + ch1.length);
+                merged1.set(this._pending[1]);
+                merged1.set(ch1, this._pending[1].length);
+                this._pending[1] = merged1;
+                if (this._pending[0].length >= 1920 && this._pending[1].length >= 1920) {
+                  const out0 = this._pending[0].slice(0, 1920);
+                  const out1 = this._pending[1].slice(0, 1920);
+                  this._pending[0] = this._pending[0].slice(1920);
+                  this._pending[1] = this._pending[1].slice(1920);
+                  this.port.postMessage({ ch0: out0, ch1: out1 }, [out0.buffer, out1.buffer]);
+                }
               }
             }
             return true;
