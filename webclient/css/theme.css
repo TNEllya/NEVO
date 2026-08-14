@@ -412,6 +412,7 @@ body {
 }
 
 .rail-item {
+  position: relative;
   width: 48px; height: 48px;
   background: var(--color-bg-tertiary);
   color: var(--color-text-muted);
@@ -429,6 +430,18 @@ body {
   border-radius: var(--radius-md);
   background: var(--color-primary);
   color: var(--color-text-inverse);
+}
+
+/* 视频大厅入口：rail 图标右上角在线成员数徽章 */
+.rail-badge {
+  position: absolute; top: 4px; right: 5px;
+  min-width: 15px; height: 15px; padding: 0 4px;
+  display: flex; align-items: center; justify-content: center;
+  background: var(--state-error);
+  color: var(--color-text-inverse);
+  border-radius: var(--radius-full);
+  font-size: 9px; font-weight: var(--weight-bold);
+  line-height: 1;
 }
 
 .rail-spacer { flex: 1; }
@@ -536,6 +549,65 @@ body {
 .user-action-btn:hover { background: var(--color-bg-hover); color: var(--color-text-primary); }
 .user-action-btn.active { color: var(--state-error); }
 .user-action-btn.deafened { color: var(--state-error); }
+
+/* Channel share bar（屏幕共享 / 音频共享，位于静音/闭麦上方） */
+.share-bar {
+  flex-shrink: 0;
+  display: flex; gap: 6px;
+  padding: 6px 8px 0;
+  background: var(--color-bg-tertiary);
+}
+.share-btn {
+  flex: 1;
+  height: 28px;
+  display: flex; align-items: center; justify-content: center; gap: 4px;
+  border-radius: var(--radius-sm);
+  font-size: var(--text-xs);
+  color: var(--color-text-muted);
+  border: 1px solid var(--color-border);
+  background: transparent;
+  cursor: pointer;
+  user-select: none;
+  transition: background var(--transition-fast), color var(--transition-fast),
+              border-color var(--transition-fast);
+}
+.share-btn:hover { background: var(--color-bg-hover); color: var(--color-text-primary); }
+.share-btn.active {
+  color: var(--state-error);
+  border-color: var(--state-error);
+  background: rgba(237, 66, 69, 0.08);
+}
+
+/* 频道共享浮窗（接收端渲染，右下角） */
+.share-overlay {
+  position: fixed; right: 16px; bottom: 16px;
+  z-index: 1200;
+  display: flex; flex-direction: column; gap: 10px;
+  max-width: 360px;
+  pointer-events: none;
+}
+.share-tile {
+  pointer-events: auto;
+  background: var(--color-bg-tertiary);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  overflow: hidden;
+  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.35);
+}
+.share-tile-head {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 4px 8px;
+  font-size: var(--text-xs);
+  color: var(--color-text-muted);
+  border-bottom: 1px solid var(--color-border);
+}
+.share-tile-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.share-tile-close {
+  cursor: pointer; padding: 0 4px; border-radius: var(--radius-sm);
+  color: var(--color-text-muted);
+}
+.share-tile-close:hover { background: var(--color-bg-hover); color: var(--color-text-primary); }
+.share-tile canvas { display: block; width: 100%; }
 
 /* ---- Column 3: Main Content ---- */
 
@@ -789,34 +861,6 @@ body {
   transition: background var(--transition-fast);
 }
 .voice-call-btn:hover { background: var(--color-primary-subtle); }
-
-/* ============================================================
-   Video Lobby Entry (left sidebar bottom)
-   ============================================================ */
-
-.lobby-entry {
-  flex-shrink: 0;
-  margin: 0 8px 8px;
-  padding: 8px 12px;
-  display: flex; align-items: center; gap: 8px;
-  background: var(--color-primary-dim);
-  border: 1px solid var(--color-primary);
-  border-radius: var(--radius-md);
-  color: var(--color-primary);
-  font-size: var(--text-sm); font-weight: var(--weight-medium);
-  cursor: pointer;
-  transition: background var(--transition-fast);
-}
-.lobby-entry:hover { background: var(--color-primary-subtle); }
-.lobby-entry-name { flex: 1; }
-.lobby-entry-badge {
-  min-width: 18px; height: 18px; padding: 0 5px;
-  display: flex; align-items: center; justify-content: center;
-  background: var(--color-primary);
-  color: var(--color-text-inverse);
-  border-radius: var(--radius-full);
-  font-size: 11px; font-weight: var(--weight-bold);
-}
 
 /* ============================================================
    Video Call Page

@@ -589,7 +589,11 @@ class ClientBridge:
                         height = int(params.get("height", 480))
                         fps = int(params.get("fps", 30))
                         is_keyframe = bool(params.get("keyframe", False))
-                        self._media_bridge.send_video_frame(raw, width, height, fps, 0, is_keyframe)
+                        # stream: "camera"(0, 默认 1v1/大厅) | "screen"(2 屏幕共享) | "audio"(1 应用音频共享)
+                        stream = params.get("stream", "camera")
+                        stream_type = {"screen": 2, "audio": 1}.get(stream, 0)
+                        self._media_bridge.send_video_frame(
+                            raw, width, height, fps, 0, is_keyframe, stream_type)
                 return {"ok": True}
 
             else:
@@ -930,9 +934,11 @@ class MediaBridge:
         except Exception:
             pass
 
-    def send_video_frame(self, encoded_data, width, height, fps, frame_type, is_keyframe):
-        """将编码后的 H.264 NAL 包装为 VideoPacketHeader + 加密 + UDP 发送。
-        NAL 分片：超过 1200 字节时拆分。"""
+    def send_video_frame(self, encoded_data, width, height, fps, frame_type, is_keyframe,
+                         stream_type=0):
+        """将编码后的 H.264 NAL（或共享音频 Opus 帧）包装为 VideoPacketHeader + 加密 + UDP 发送。
+        NAL 分片：超过 1200 字节时拆分。
+        stream_type: 0=Camera(1v1/大厅视频), 1=SharedAudio(应用音频共享), 2=ScreenVideo(屏幕共享)"""
         if not self._video_sock or not self._server_video_addr or not self._crypto:
             return
         try:
@@ -959,6 +965,7 @@ class MediaBridge:
                 header.fps = fps
                 header.call_id = self._call_id
                 header.tcp_tunnel = False
+                header.stream_type = stream_type
                 self._video_seq += 1
                 header_bytes = header.SerializeToString()
                 # 视频使用相同的 encrypt（与 decrypt_simple 配对）
@@ -1203,6 +1210,9 @@ class MediaBridge:
                 # 空载荷不转发（与语音路径一致，避免解码器进入错误状态）
                 if len(plaintext) == 0:
                     continue
+                # 闭麦：不播放远端音频（含应用音频共享流）
+                if self._deafened:
+                    continue
                 seq = header.sequence_number
                 frag_idx = header.fragment_index
                 frag_total = header.fragment_total
@@ -1225,7 +1235,16 @@ class MediaBridge:
                 continue
 
     def _send_video_frame_event(self, header, nal_data):
-        """将重组后的视频 NAL 通过 WS 事件发送给浏览器。"""
+        """将重组后的帧通过 WS 事件发送给浏览器。
+
+        stream_type=1（应用音频共享）→ audio_share_frame 事件；
+        其余（摄像头/屏幕共享视频）→ video_frame 事件（携带 stream 标识）。"""
+        if header.stream_type == 1:
+            self._send_media_event("audio_share_frame", {
+                "sender_id": header.sender_id,
+                "data": base64.b64encode(nal_data).decode('ascii'),
+            })
+            return
         self._send_media_event("video_frame", {
             "sender_id": header.sender_id,
             "width": header.width,
@@ -1233,6 +1252,7 @@ class MediaBridge:
             "fps": header.fps,
             "frame_type": header.frame_type,
             "keyframe": header.frame_type == 0,  # 0=KeyFrame, 1=DeltaFrame
+            "stream": "screen" if header.stream_type == 2 else "camera",
             "data": base64.b64encode(nal_data).decode('ascii'),
         })
 

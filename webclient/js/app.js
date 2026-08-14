@@ -62,6 +62,8 @@
     capturingPTTKey: false,
     // Screen share
     screenSharing: false,
+    // Audio share (应用音频共享)
+    audioSharing: false,
     // Video lobby (Teams-style meeting room)
     videoLobbyActive: false,
     lobbyCamOn: false,
@@ -226,6 +228,9 @@
       case 'video_frame':
         if (window.NevoMedia) window.NevoMedia.handleVideoFrame(data);
         break;
+      case 'audio_share_frame':
+        if (window.NevoMedia) window.NevoMedia.handleAudioShareFrame(data);
+        break;
     }
   }
 
@@ -249,6 +254,10 @@
       state.connected = false;
       state.inChannel = false;
       stopVoiceEngine();
+      if (state.audioSharing) { if (window.NevoMedia) window.NevoMedia.stopAudioShare(); state.audioSharing = false; }
+      if (state.screenSharing) { if (window.NevoMedia) window.NevoMedia.stopScreenShare(); state.screenSharing = false; }
+      if (window.NevoMedia) window.NevoMedia.clearShareTargets();
+      updateShareButtons();
       if (state.videoLobbyActive) {
         stopLobbyCamera();
         state.videoLobbyActive = false;
@@ -905,17 +914,29 @@
   }
 
   // ============================================================
-  // Screen Share
+  // Screen Share / Audio Share（频道内共享）
   // ============================================================
+  function updateShareButtons() {
+    const sBtn = $('btn-screen-share');
+    if (sBtn) sBtn.classList.toggle('active', !!state.screenSharing);
+    const aBtn = $('btn-audio-share');
+    if (aBtn) aBtn.classList.toggle('active', !!state.audioSharing);
+    const vcBtn = $('vc-screen');
+    if (vcBtn) {
+      vcBtn.classList.toggle('active', !!state.screenSharing);
+      vcBtn.classList.toggle('inactive', !state.screenSharing);
+    }
+  }
+
   async function toggleScreenShare() {
     if (state.screenSharing) {
       if (window.NevoMedia) window.NevoMedia.stopScreenShare();
       state.screenSharing = false;
       await sendCommand('screen_share_stop', { channel_id: state.currentChannelId });
-      $('vc-screen').classList.remove('active');
-      $('vc-screen').classList.add('inactive');
+      updateShareButtons();
       toast(t('屏幕共享') + ' OFF', 'info');
     } else {
+      if (!state.inChannel) { toast(t('请先加入频道'), 'info', 2000); return; }
       try {
         if (window.NevoMedia) await window.NevoMedia.startScreenShare();
         state.screenSharing = true;
@@ -924,8 +945,7 @@
           source_type: 0, source_title: 'Screen',
           width: 1920, height: 1080, fps: 15,
         });
-        $('vc-screen').classList.add('active');
-        $('vc-screen').classList.remove('inactive');
+        updateShareButtons();
         toast(t('屏幕共享') + ' ON', 'success');
       } catch (e) {
         toast(t('屏幕共享') + ': ' + (e.message || e.name), 'error');
@@ -933,9 +953,37 @@
     }
   }
 
+  async function toggleAudioShare() {
+    if (state.audioSharing) {
+      if (window.NevoMedia) window.NevoMedia.stopAudioShare();
+      state.audioSharing = false;
+      updateShareButtons();
+      toast(t('音频共享') + ' OFF', 'info');
+    } else {
+      if (!state.inChannel) { toast(t('请先加入频道'), 'info', 2000); return; }
+      if (state.screenSharing) {
+        toast(t('屏幕共享已开启，请先停止屏幕共享或直接勾选共享音频'), 'info', 3500);
+        return;
+      }
+      try {
+        if (window.NevoMedia) await window.NevoMedia.startAudioShare();
+        state.audioSharing = true;
+        updateShareButtons();
+        toast(t('音频共享') + ' ON', 'success');
+      } catch (e) {
+        toast(t('音频共享') + ': ' + (e.message || e.name), 'error');
+      }
+    }
+  }
+
   function handleScreenShareState(data) {
     if (data.is_sharing) {
       toast(`${data.source_title || t('屏幕共享')}`, 'info');
+    } else {
+      // 对方停止共享：移除其频道共享浮窗（若已渲染）
+      if (window.NevoMedia && data.user_id) {
+        window.NevoMedia.removeShareTarget(Number(data.user_id));
+      }
     }
   }
 
@@ -1007,6 +1055,10 @@
 
   async function leaveChannel() {
     stopVoiceEngine();
+    if (state.audioSharing) { if (window.NevoMedia) window.NevoMedia.stopAudioShare(); state.audioSharing = false; }
+    if (state.screenSharing) { if (window.NevoMedia) window.NevoMedia.stopScreenShare(); state.screenSharing = false; }
+    if (window.NevoMedia) window.NevoMedia.clearShareTargets();
+    updateShareButtons();
     if (state.videoLobbyActive) leaveVideoLobby();
     await sendCommand('leave_channel');
     state.currentChannelId = 0;
@@ -1223,6 +1275,10 @@
 
   async function disconnect() {
     stopVoiceEngine();
+    if (state.audioSharing) { if (window.NevoMedia) window.NevoMedia.stopAudioShare(); state.audioSharing = false; }
+    if (state.screenSharing) { if (window.NevoMedia) window.NevoMedia.stopScreenShare(); state.screenSharing = false; }
+    if (window.NevoMedia) window.NevoMedia.clearShareTargets();
+    updateShareButtons();
     if (state.videoLobbyActive) leaveVideoLobby();
     await sendCommand('disconnect');
     state.connected = false;
@@ -1606,6 +1662,10 @@
     // Mute / Deafen
     $('btn-mute').addEventListener('click', toggleMute);
     $('btn-deafen').addEventListener('click', toggleDeafen);
+
+    // Screen share / Audio share（左下角按钮）
+    $('btn-screen-share').addEventListener('click', toggleScreenShare);
+    $('btn-audio-share').addEventListener('click', toggleAudioShare);
 
     // Settings navigation
     $('btn-settings').addEventListener('click', () => showPage('page-settings'));

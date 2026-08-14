@@ -42,6 +42,23 @@
     remoteVideoCtx: null,
     // 视频大厅：user_id -> { canvas, ctx, decoder, w, h }（多人网格解码目标）
     lobbyTargets: new Map(),
+    // 频道内共享画面浮窗：sender_id -> { tile, canvas, ctx, decoder, w, h, lastFrameTime }
+    shareTargets: new Map(),
+    _shareStaleTimer: null,
+    // 应用音频共享（发送端）
+    audioShareActive: false,
+    audioShareStream: null,
+    audioShareCtx: null,
+    audioShareEncoder: null,
+    audioShareWorkletNode: null,
+    _audioShareFrameCount: 0,
+    _screenShareAudio: false,
+    // 应用音频共享（接收端解码播放）
+    audioShareDecoder: null,
+    audioShareQueue: [],
+    audioSharePlaying: false,
+    _audioShareNextPlayTime: 0,
+    _audioShareDrainTimer: null,
     // PTT
     pttActive: false,
     inputMode: 'continuous', // continuous | ptt | vad
@@ -372,6 +389,15 @@
     MediaState.remoteAudioQueue = [];
     MediaState.remoteAudioPlaying = false;
     MediaState._nextPlayTime = 0;
+    // 清理共享音频播放（解码器/队列随远端上下文一并关闭）
+    if (MediaState._audioShareDrainTimer) { clearTimeout(MediaState._audioShareDrainTimer); MediaState._audioShareDrainTimer = null; }
+    if (MediaState.audioShareDecoder) {
+      try { MediaState.audioShareDecoder.close(); } catch (_) {}
+      MediaState.audioShareDecoder = null;
+    }
+    MediaState.audioShareQueue = [];
+    MediaState.audioSharePlaying = false;
+    MediaState._audioShareNextPlayTime = 0;
     if (MediaState.remoteMasterGain) {
       try { MediaState.remoteMasterGain.disconnect(); } catch (_) {}
       MediaState.remoteMasterGain = null;
@@ -847,6 +873,15 @@
     // 与语音一致：空载荷直接跳过，避免解码器进入错误/关闭状态
     if (!buf.byteLength) return;
 
+    // 屏幕共享帧（stream=screen）→ 频道共享浮窗；
+    // 处于 1v1 通话/视频大厅时仍走既有渲染路径（保持通话中共享行为不变）
+    if (data.stream === 'screen' &&
+        MediaState.lobbyTargets.size === 0 &&
+        !(MediaState.videoDecoder && MediaState.videoDecoder.state === 'configured')) {
+      handleShareScreenFrame(data, buf);
+      return;
+    }
+
     // 视频大厅模式：按 sender_id 路由到各成员的解码器
     if (MediaState.lobbyTargets.size > 0) {
       const target = MediaState.lobbyTargets.get(Number(data.sender_id) || 0);
@@ -892,6 +927,214 @@
     }
   }
 
+  // ---- 频道内共享画面浮窗（屏幕共享接收渲染） ----
+
+  function shareUserDisplayName(senderId) {
+    const appState = global.NevoApp && global.NevoApp.state;
+    const users = (appState && appState.channelUsers) || [];
+    const u = users.find(item => Number(item.id) === senderId);
+    return (u && u.username) || ('#' + senderId);
+  }
+
+  function startShareStaleCheck() {
+    if (MediaState._shareStaleTimer) return;
+    // 长时间无帧（发送方暂停/网络中断）隐藏浮窗，避免黑屏残留
+    MediaState._shareStaleTimer = setInterval(() => {
+      const now = Date.now();
+      for (const [, target] of MediaState.shareTargets) {
+        if (target.tile && target.tile.style.display !== 'none' && now - (target.lastFrameTime || 0) > 2500) {
+          target.tile.style.display = 'none';
+        }
+      }
+    }, 1000);
+  }
+
+  function stopShareStaleCheck() {
+    if (MediaState._shareStaleTimer) { clearInterval(MediaState._shareStaleTimer); MediaState._shareStaleTimer = null; }
+  }
+
+  // 惰性创建共享者浮窗 tile（右下角 overlay）
+  function ensureShareTarget(senderId) {
+    const overlay = document.getElementById('share-overlay');
+    if (!overlay) return null;
+    let target = MediaState.shareTargets.get(senderId);
+    if (target) return target;
+    const tile = document.createElement('div');
+    tile.className = 'share-tile';
+    tile.dataset.userId = senderId;
+    const head = document.createElement('div');
+    head.className = 'share-tile-head';
+    const name = document.createElement('span');
+    name.className = 'share-tile-name';
+    name.textContent = shareUserDisplayName(senderId) + ' ' + (global.NevoI18n ? global.NevoI18n.t('正在共享屏幕') : '正在共享屏幕');
+    const close = document.createElement('span');
+    close.className = 'share-tile-close';
+    close.textContent = '×';
+    close.title = (global.NevoI18n ? global.NevoI18n.t('关闭') : '关闭');
+    close.addEventListener('click', () => removeShareTarget(senderId));
+    head.appendChild(name);
+    head.appendChild(close);
+    const canvas = document.createElement('canvas');
+    tile.appendChild(head);
+    tile.appendChild(canvas);
+    overlay.appendChild(tile);
+    target = { senderId, tile, canvas, ctx: canvas.getContext('2d', { alpha: false }), decoder: null, w: 0, h: 0, lastFrameTime: 0 };
+    MediaState.shareTargets.set(senderId, target);
+    startShareStaleCheck();
+    return target;
+  }
+
+  function renderShareFrame(frame, target) {
+    if (!target || !target.canvas || !target.ctx) { frame.close(); return; }
+    if (target.tile.style.display === 'none') target.tile.style.display = 'block';
+    if (target.w !== frame.codedWidth || target.h !== frame.codedHeight) {
+      target.canvas.width = frame.codedWidth;
+      target.canvas.height = frame.codedHeight;
+      target.w = frame.codedWidth;
+      target.h = frame.codedHeight;
+    }
+    target.ctx.drawImage(frame, 0, 0);
+    frame.close();
+  }
+
+  function handleShareScreenFrame(data, buf) {
+    const senderId = Number(data.sender_id) || 0;
+    if (!senderId) return;
+    const target = ensureShareTarget(senderId);
+    if (!target) return;
+    // 惰性创建解码器：按发送方分辨率/帧率推断 codec（与发送端同一规则）
+    if (!target.decoder) {
+      const codec = pickVideoCodec(data.width || 640, data.height || 480, data.fps || 15);
+      try {
+        target.decoder = new VideoDecoder({
+          output: (frame) => renderShareFrame(frame, target),
+          error: (e) => console.error('[MEDIA] Share VideoDecoder error:', e),
+        });
+        target.decoder.configure({
+          codec,
+          width: data.width || 640,
+          height: data.height || 480,
+        });
+      } catch (e) { return; }
+    }
+    if (!target.decoder || target.decoder.state !== 'configured') return;
+    try {
+      target.decoder.decode(new EncodedVideoChunk({
+        type: data.keyframe ? 'key' : 'delta',
+        timestamp: Date.now() * 1000,
+        data: buf,
+      }));
+      target.lastFrameTime = Date.now();
+    } catch (e) {
+      // 解码错误，忽略
+    }
+  }
+
+  // 移除某个共享者的浮窗（发送方停止共享 / 用户手动关闭）
+  function removeShareTarget(senderId) {
+    const target = MediaState.shareTargets.get(senderId);
+    if (!target) return;
+    if (target.decoder) { try { target.decoder.close(); } catch (_) {} }
+    if (target.tile && target.tile.parentNode) target.tile.parentNode.removeChild(target.tile);
+    MediaState.shareTargets.delete(senderId);
+    if (MediaState.shareTargets.size === 0) stopShareStaleCheck();
+  }
+
+  function clearShareTargets() {
+    for (const [, target] of MediaState.shareTargets) {
+      if (target.decoder) { try { target.decoder.close(); } catch (_) {} }
+      if (target.tile && target.tile.parentNode) target.tile.parentNode.removeChild(target.tile);
+    }
+    MediaState.shareTargets.clear();
+    stopShareStaleCheck();
+  }
+
+  // ---- 接收应用音频共享（解码播放） ----
+
+  function handleAudioShareFrame(data) {
+    if (!data || !data.data || typeof AudioDecoder === 'undefined') return;
+    const buf = base64ToArrayBuffer(data.data);
+    // 空载荷直接跳过，避免解码器进入错误/关闭状态
+    if (!buf.byteLength) return;
+    try {
+      // 远端播放上下文惰性创建（未开语音时也能播放共享音频）
+      if (!MediaState.remoteAudioContext) {
+        MediaState.remoteAudioContext = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 48000 });
+        MediaState.remoteMasterGain = MediaState.remoteAudioContext.createGain();
+        MediaState.remoteMasterGain.gain.value = 1.0;
+        MediaState.remoteMasterGain.connect(MediaState.remoteAudioContext.destination);
+      }
+      if (!MediaState.audioShareDecoder) {
+        MediaState.audioShareDecoder = new AudioDecoder({
+          output: (frame) => playAudioShareFrame(frame),
+          error: (e) => console.error('[MEDIA] AudioShare decoder error:', e),
+        });
+        // 共享音频为立体声（应用音频 loopback 通常为 2 声道）
+        MediaState.audioShareDecoder.configure({
+          codec: 'opus',
+          sampleRate: 48000,
+          numberOfChannels: 2,
+        });
+      }
+      if (MediaState.audioShareDecoder.state !== 'configured') return;
+      MediaState.audioShareDecoder.decode(new EncodedAudioChunk({
+        type: 'key',
+        timestamp: Date.now() * 1000,
+        data: buf,
+      }));
+    } catch (e) {
+      // 解码错误，忽略
+    }
+  }
+
+  // 共享音频播放队列（与语音播放队列独立，避免互相挤占排程时间槽）
+  function playAudioShareFrame(frame) {
+    if (!MediaState.remoteAudioContext) { frame.close(); return; }
+    try {
+      const ctx = MediaState.remoteAudioContext;
+      const buf = ctx.createBuffer(frame.numberOfChannels, frame.numberOfFrames, frame.sampleRate);
+      for (let ch = 0; ch < frame.numberOfChannels; ch++) {
+        const chData = new Float32Array(frame.numberOfFrames);
+        frame.copyTo(chData, { planeIndex: ch });
+        buf.copyToChannel(chData, ch);
+      }
+      frame.close();
+      if (MediaState.audioShareQueue.length >= REMOTE_QUEUE_MAX) MediaState.audioShareQueue.shift();
+      MediaState.audioShareQueue.push(buf);
+      if (!MediaState.audioSharePlaying && MediaState.audioShareQueue.length >= REMOTE_PREFILL) {
+        MediaState.audioSharePlaying = true;
+        drainAudioShare();
+      }
+    } catch (e) {
+      frame.close();
+    }
+  }
+
+  function drainAudioShare() {
+    const buf = MediaState.audioShareQueue.shift();
+    if (!buf || !MediaState.remoteAudioContext) {
+      MediaState.audioSharePlaying = false;
+      return;
+    }
+    const ctx = MediaState.remoteAudioContext;
+    try {
+      const src = ctx.createBufferSource();
+      src.buffer = buf;
+      src.connect(MediaState.remoteMasterGain || ctx.destination);
+      const now = ctx.currentTime;
+      if (MediaState._audioShareNextPlayTime < now + 0.003) {
+        MediaState._audioShareNextPlayTime = now + 0.003;
+      }
+      src.start(MediaState._audioShareNextPlayTime);
+      MediaState._audioShareNextPlayTime += buf.duration;
+      const delayMs = Math.max(2, (MediaState._audioShareNextPlayTime - ctx.currentTime) * 1000 - 5);
+      MediaState._audioShareDrainTimer = setTimeout(drainAudioShare, delayMs);
+    } catch (e) {
+      MediaState._audioShareDrainTimer = setTimeout(
+        drainAudioShare, Math.max(10, (buf.duration || 0.02) * 1000));
+    }
+  }
+
   // ============================================================
   // 屏幕共享
   // ============================================================
@@ -901,7 +1144,7 @@
     try {
       MediaState.screenStream = await navigator.mediaDevices.getDisplayMedia({
         video: { width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 15 } },
-        audio: false,
+        audio: true, // 允许用户在源选择器中勾选"共享音频"（应用音频随画面一起共享）
       });
 
       if (typeof VideoEncoder !== 'undefined') {
@@ -915,6 +1158,7 @@
               height: sh,
               fps: sf,
               keyframe: chunk.type === 'key',
+              stream: 'screen',
             });
           },
           error: (e) => console.error('[MEDIA] Screen encoder error:', e),
@@ -950,9 +1194,17 @@
       }
 
       // 用户点击浏览器原生"停止共享"按钮时
-      MediaState.screenStream.getVideoTracks()[0].addEventListener('ended', () => {
-        stopScreenShare();
-      });
+      const shareVideoTrack = MediaState.screenStream.getVideoTracks()[0];
+      if (shareVideoTrack) {
+        shareVideoTrack.addEventListener('ended', () => {
+          stopScreenShare();
+        });
+      }
+      // 用户在源选择器中勾选了"共享音频"：编码并发送应用音频（与画面同流中继）
+      if (MediaState.screenStream.getAudioTracks().length > 0) {
+        MediaState._screenShareAudio = true;
+        await startAudioShareStream(MediaState.screenStream);
+      }
 
       MediaState.screenActive = true;
       console.log('[MEDIA] Screen share started');
@@ -965,6 +1217,11 @@
   function stopScreenShare() {
     MediaState.screenActive = false;
     MediaState._screenFrameCount = 0;
+    // 若屏幕共享同时携带了应用音频，一并停止
+    if (MediaState._screenShareAudio) {
+      MediaState._screenShareAudio = false;
+      stopAudioShare();
+    }
     if (MediaState.screenEncoder) {
       try { MediaState.screenEncoder.flush(); MediaState.screenEncoder.close(); } catch (_) {}
       MediaState.screenEncoder = null;
@@ -974,6 +1231,142 @@
       MediaState.screenStream = null;
     }
     console.log('[MEDIA] Screen share stopped');
+  }
+
+  // ============================================================
+  // 应用音频共享（独立于屏幕共享，仅共享应用/系统音频）
+  // ============================================================
+
+  async function startAudioShare() {
+    if (MediaState.audioShareActive) return;
+    try {
+      // 浏览器原生源选择器：选择应用窗口/标签页/屏幕并共享其音频
+      const stream = await navigator.mediaDevices.getDisplayMedia({
+        video: false,
+        audio: true,
+      });
+      await startAudioShareStream(stream);
+      MediaState.audioShareActive = true;
+      console.log('[MEDIA] Audio share started');
+    } catch (e) {
+      console.error('[MEDIA] Failed to start audio share:', e);
+      throw e;
+    }
+  }
+
+  // 启动共享音频编码链：2ch Opus 48kHz / 128kbps → video UDP 通道（stream=audio）
+  async function startAudioShareStream(stream) {
+    try {
+      const ctx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 48000 });
+      const source = ctx.createMediaStreamSource(stream);
+
+      MediaState.audioShareEncoder = new AudioEncoder({
+        output: (chunk) => {
+          if (!MediaState.audioShareActive && !MediaState._screenShareAudio) return;
+          const buf = new ArrayBuffer(chunk.byteLength);
+          chunk.copyTo(buf);
+          sendMediaFrame('video', buf, {
+            width: 0, height: 0, fps: 0,
+            keyframe: true,
+            stream: 'audio',
+          });
+        },
+        error: (e) => console.error('[MEDIA] AudioShare encoder error:', e),
+      });
+      MediaState.audioShareEncoder.configure({
+        codec: 'opus',
+        sampleRate: 48000,
+        numberOfChannels: 2,
+        bitrate: 128000,
+      });
+
+      // 2ch AudioWorklet：累积 1920 样本（20ms @ 48kHz 立体声）再投递，
+      // 与语音路径相同原因（保证 20ms 帧、降低主线程消息频率）
+      const workletSrc = `
+        class NevoShareProcessor extends AudioWorkletProcessor {
+          constructor() {
+            super();
+            this._pending = [new Float32Array(0), new Float32Array(0)];
+          }
+          process(inputs) {
+            const input = inputs[0];
+            if (input && input.length >= 2) {
+              let got = false;
+              for (let ch = 0; ch < 2; ch++) {
+                const src = input[ch];
+                if (!src || !src.length) continue;
+                got = true;
+                const merged = new Float32Array(this._pending[ch].length + src.length);
+                merged.set(this._pending[ch]);
+                merged.set(src, this._pending[ch].length);
+                this._pending[ch] = merged;
+              }
+              if (got && this._pending[0].length >= 1920) {
+                const out0 = this._pending[0].slice(0, 1920);
+                const out1 = this._pending[1].slice(0, 1920);
+                this._pending[0] = this._pending[0].slice(1920);
+                this._pending[1] = this._pending[1].slice(1920);
+                this.port.postMessage({ ch0: out0, ch1: out1 }, [out0.buffer, out1.buffer]);
+              }
+            }
+            return true;
+          }
+        }
+        registerProcessor('nevo-share-processor', NevoShareProcessor);
+      `;
+      const blobUrl = URL.createObjectURL(new Blob([workletSrc], { type: 'application/javascript' }));
+      await ctx.audioWorklet.addModule(blobUrl);
+      URL.revokeObjectURL(blobUrl);
+      const workletNode = new AudioWorkletNode(ctx, 'nevo-share-processor');
+      workletNode.port.onmessage = (ev) => {
+        if (!MediaState.audioShareEncoder || MediaState.audioShareEncoder.state !== 'configured') return;
+        const { ch0, ch1 } = ev.data;
+        const planar = new Float32Array(ch0.length + ch1.length);
+        planar.set(ch0, 0);
+        planar.set(ch1, ch0.length);
+        const frame = new AudioData({
+          format: 'f32-planar',
+          sampleRate: 48000,
+          numberOfFrames: ch0.length,
+          numberOfChannels: 2,
+          timestamp: ctx.currentTime * 1e6,
+          data: planar,
+        });
+        try { MediaState.audioShareEncoder.encode(frame); } catch (err) { /* 编码器可能处于错误状态 */ }
+        frame.close();
+      };
+      source.connect(workletNode);
+      // 不连接 destination：避免本地回放自己共享的音频造成回声
+
+      MediaState.audioShareCtx = ctx;
+      MediaState.audioShareWorkletNode = workletNode;
+      MediaState.audioShareStream = stream;
+    } catch (e) {
+      console.error('[MEDIA] Failed to start audio share stream:', e);
+      throw e;
+    }
+  }
+
+  function stopAudioShare() {
+    MediaState.audioShareActive = false;
+    MediaState._audioShareFrameCount = 0;
+    if (MediaState.audioShareEncoder) {
+      try { MediaState.audioShareEncoder.flush(); MediaState.audioShareEncoder.close(); } catch (_) {}
+      MediaState.audioShareEncoder = null;
+    }
+    if (MediaState.audioShareWorkletNode) {
+      try { MediaState.audioShareWorkletNode.disconnect(); } catch (_) {}
+      MediaState.audioShareWorkletNode = null;
+    }
+    if (MediaState.audioShareCtx) {
+      try { MediaState.audioShareCtx.close(); } catch (_) {}
+      MediaState.audioShareCtx = null;
+    }
+    if (MediaState.audioShareStream) {
+      MediaState.audioShareStream.getTracks().forEach(t => t.stop());
+      MediaState.audioShareStream = null;
+    }
+    console.log('[MEDIA] Audio share stopped');
   }
 
   // ============================================================
@@ -1068,6 +1461,11 @@
     clearLobbyVideoTargets,
     startScreenShare,
     stopScreenShare,
+    startAudioShare,
+    stopAudioShare,
+    handleAudioShareFrame,
+    removeShareTarget,
+    clearShareTargets,
     setInputMode,
     setPTT,
     playSound,
