@@ -19,6 +19,7 @@
   cd NEVO && python webclient/tests/test_share_stream_e2e.py
 """
 import json
+import os
 import sys
 import threading
 import time
@@ -29,7 +30,9 @@ sys.path.insert(0, 'src/client/gui_python')
 import gateway as G
 from nevo_client import NevoClient
 
-HOST, PORT = '127.0.0.1', 24430
+# 目标服务器：默认本地；可用 NEVO_TEST_HOST / NEVO_TEST_PORT 覆盖（如远端部署验证）
+HOST = os.environ.get('NEVO_TEST_HOST', '127.0.0.1')
+PORT = int(os.environ.get('NEVO_TEST_PORT', '24430'))
 CHANNEL = 1  # Root
 
 
