@@ -1551,7 +1551,12 @@ class GatewayHandler(SimpleHTTPRequestHandler):
             pass
         finally:
             bridge.shutdown()
-            ws_send_close(self.wfile, ws_lock)
+            # 连接已断开时 ws_send_close 可能抛异常——必须保证计数递减执行，
+            # 否则活跃计数泄漏导致空闲退出永不触发
+            try:
+                ws_send_close(self.wfile, ws_lock)
+            except Exception:
+                pass
             # 最后一个连接断开后启动空闲退出定时器
             with _ACTIVE_WS_LOCK:
                 _ACTIVE_WS -= 1
