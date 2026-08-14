@@ -114,25 +114,14 @@ function startGateway() {
 }
 
 function stopGateway() {
-  const pidsToKill = [];
+  // 只终止本进程启动的 gateway 子进程。
+  // 手动启动/历史残留的 gateway 由 gateway 自身的空闲退出机制兜底
+  // （全部 WS 连接断开后 60s 自动退出）——按端口强杀会误伤正在使用
+  // 同一 gateway 的浏览器客户端（Electron 关闭 → 浏览器断连）。
   if (gatewayProcess && !gatewayProcess.killed) {
     console.log('[NEVO] Stopping gateway...');
-    pidsToKill.push(gatewayProcess.pid);
+    killProcessTree(gatewayProcess.pid);
     gatewayProcess = null;
-  }
-  // 复用已有 gateway（本进程未启动它，如历史残留/手动启动的实例）时，
-  // 按端口定位占用进程一并清理，保证点右上角叉叉关闭窗口时 Gateway 一定退出。
-  try {
-    const pid = findPidByPort(GATEWAY_PORT, GATEWAY_HOST);
-    if (pid && !pidsToKill.includes(pid)) {
-      console.log(`[NEVO] Stopping gateway on port ${GATEWAY_PORT} (pid ${pid})...`);
-      pidsToKill.push(pid);
-    }
-  } catch (e) {
-    console.error('[NEVO] Error finding gateway pid:', e);
-  }
-  for (const pid of pidsToKill) {
-    killProcessTree(pid);
   }
 }
 
@@ -150,31 +139,6 @@ function killProcessTree(pid) {
   } catch (e) {
     console.error('[NEVO] Error killing process', pid, e);
   }
-}
-
-// 查找监听指定端口的进程 PID（Windows netstat / Unix lsof）。
-// 使用 execFileSync 参数数组，不经 shell 解释，避免命令注入。
-function findPidByPort(port, host = '127.0.0.1') {
-  try {
-    const { execFileSync } = require('child_process');
-    if (process.platform === 'win32') {
-      const out = execFileSync('netstat', ['-ano', '-p', 'tcp'], { encoding: 'utf8', windowsHide: true });
-      for (const line of out.split('\n')) {
-        // TCP    127.0.0.1:8088   0.0.0.0:0   LISTENING   <pid>
-        const m = line.match(/^\s*TCP\s+(\S+):(\d+)\s+\S+\s+LISTENING\s+(\d+)\s*$/);
-        if (!m || Number(m[2]) !== port) continue;
-        const addr = m[1];
-        if (addr === host || addr === '0.0.0.0' || addr === '[::]' || addr === '127.0.0.1' || addr === '::1') {
-          const pid = Number(m[3]);
-          if (pid > 0) return pid;
-        }
-      }
-    } else {
-      const out = execFileSync('lsof', ['-ti', 'tcp:' + String(port)], { encoding: 'utf8' }).trim();
-      if (out) return Number(out.split('\n')[0]);
-    }
-  } catch (_) {}
-  return null;
 }
 
 async function createWindow() {
