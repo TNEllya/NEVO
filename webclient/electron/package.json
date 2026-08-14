@@ -1,7 +1,7 @@
 {
   "name": "nevo-web-client",
   "version": "0.0.2-beta.0",
-  "buildVersion": "BETA0.0.6",
+  "buildVersion": "BETA0.0.7",
   "description": "NEVO Web Client — Discord-style frontend with Python gateway backend",
   "main": "main.js",
   "author": "NEVO",
@@ -20,8 +20,8 @@
   },
   "build": {
     "appId": "com.nevo.webclient",
-    "productName": "NEVO Web Client",
-    "buildVersion": "BETA0.0.6",
+    "productName": "NEVO",
+    "buildVersion": "BETA0.0.7",
     "directories": {
       "output": "../../NEVO"
     },
@@ -44,7 +44,7 @@
         "nsis"
       ],
       "icon": "app-icon.ico",
-      "artifactName": "NEVO.Web.Client.BETA0.0.6.Setup.${ext}",
+      "artifactName": "NEVO.Web.Client.BETA0.0.7.Setup.${ext}",
       "signAndEditExecutable": false,
       "verifyUpdateCodeSignature": false
     },
@@ -53,7 +53,8 @@
       "allowToChangeInstallationDirectory": true,
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true,
-      "shortcutName": "NEVO Web Client",
+      "shortcutName": "NEVO",
+      "uninstallDisplayName": "NEVO",
       "include": "nsis/shortcuts.nsh",
       "installerIcon": "app-icon.ico",
       "uninstallerIcon": "app-icon.ico",

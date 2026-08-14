@@ -159,7 +159,7 @@ async function createWindow() {
     height: 800,
     minWidth: 900,
     minHeight: 600,
-    title: 'NEVO Web Client',
+    title: 'NEVO',
     icon: appIcon,
     backgroundColor: '#0F0D0A',
     autoHideMenuBar: true,

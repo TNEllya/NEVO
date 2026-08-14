@@ -84,7 +84,7 @@
     </div>
   </div>
   <p style="position:absolute; bottom:20px; left:50%; transform:translateX(-50%); font-size:var(--text-xs); color:var(--color-text-muted); font-family:var(--font-mono);">
-    NEVO <span id="app-version-footer">dev</span> Web
+    NEVO <span id="app-version-footer">dev</span>
   </p>
 </div>
 
@@ -99,6 +99,11 @@
     <div class="rail-separator"></div>
     <div class="rail-item" data-i18n-title="服务器" data-rail="home">
       <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/></svg>
+    </div>
+    <!-- Video lobby entry (left rail) -->
+    <div class="rail-item" data-i18n-title="视频大厅" id="lobby-entry">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="23 7 16 12 23 17 23 7"/><rect x="1" y="5" width="15" height="14" rx="2" ry="2"/></svg>
+      <span class="rail-badge" id="lobby-entry-badge" style="display:none;">0</span>
     </div>
     <div class="rail-spacer"></div>
     <div class="rail-item" data-i18n-title="设置" data-rail="settings">
@@ -123,12 +128,6 @@
     </div>
     <div class="channel-list custom-scrollbar" id="channel-list">
       <!-- Channels populated by JS -->
-    </div>
-    <!-- Video lobby entry (left sidebar bottom) -->
-    <div class="lobby-entry" id="lobby-entry">
-      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="23 7 16 12 23 17 23 7"/><rect x="1" y="5" width="15" height="14" rx="2" ry="2"/></svg>
-      <span class="lobby-entry-name" data-i18n="视频大厅">视频大厅</span>
-      <span class="lobby-entry-badge" id="lobby-entry-badge" style="display:none;">0</span>
     </div>
     <div class="user-bar">
       <div class="user-avatar bg-primary" id="my-avatar">A</div>
@@ -534,7 +533,7 @@
         <div class="settings-row">
           <div>
             <div class="sr-label" data-i18n="版本">版本</div>
-            <div class="sr-desc mono">NEVO <span id="app-version-about">dev</span> Web Client</div>
+            <div class="sr-desc mono">NEVO <span id="app-version-about">dev</span></div>
           </div>
         </div>
         <div class="settings-row">
