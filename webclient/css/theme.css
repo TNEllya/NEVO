@@ -1027,7 +1027,7 @@ body {
    Video Lobby Page (Teams-style meeting room)
    ============================================================ */
 
-#page-video-lobby {
+#page-video-lobby, #page-share-lobby {
   position: relative; overflow: hidden;
   background: var(--color-bg-base);
   flex-direction: column;
@@ -1131,6 +1131,88 @@ video.lobby-tile-video { transform: scaleX(-1); /* 本地预览镜像 */ }
   border-radius: var(--radius-full);
   color: var(--color-text-secondary);
 }
+
+/* ---- 共享大厅：屏幕共享 tile 适配网格 ---- */
+
+.share-lobby-grid .share-tile {
+  position: relative; width: auto; aspect-ratio: 16 / 9;
+  display: flex; flex-direction: column;
+  background: var(--color-bg-secondary);
+}
+.share-lobby-grid .share-tile-head {
+  flex-shrink: 0;
+  background: var(--color-bg-tertiary);
+}
+.share-lobby-grid .share-tile canvas {
+  flex: 1; min-height: 0;
+  object-fit: contain;
+  width: 100%; height: 100%;
+}
+
+/* 音频共享卡（无画面，占位展示） */
+.share-lobby-audio-card {
+  position: relative;
+  aspect-ratio: 16 / 9;
+  background: var(--color-bg-secondary);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-lg);
+  overflow: hidden;
+  display: flex; flex-direction: column;
+  align-items: center; justify-content: center; gap: 10px;
+}
+.share-lobby-audio-card .slac-icon {
+  width: 56px; height: 56px;
+  border-radius: var(--radius-full);
+  background: var(--color-primary-dim);
+  color: var(--color-primary);
+  display: flex; align-items: center; justify-content: center;
+}
+.share-lobby-audio-card .slac-name {
+  font-size: var(--text-sm); font-weight: var(--weight-medium);
+  color: var(--color-text-primary);
+}
+.share-lobby-audio-card .slac-tag {
+  font-size: var(--text-xs); color: var(--color-text-muted);
+}
+.share-lobby-audio-card .slac-eq {
+  display: flex; align-items: flex-end; gap: 3px; height: 14px;
+}
+.share-lobby-audio-card .slac-eq .bar {
+  width: 3px; border-radius: 2px;
+  background: var(--color-primary);
+  animation: share-eq 0.8s ease-in-out infinite;
+}
+.share-lobby-audio-card .slac-eq .bar:nth-child(2) { animation-delay: 0.15s; }
+.share-lobby-audio-card .slac-eq .bar:nth-child(3) { animation-delay: 0.3s; }
+.share-lobby-audio-card .slac-eq .bar:nth-child(4) { animation-delay: 0.45s; }
+@keyframes share-eq {
+  0%, 100% { height: 4px; }
+  50% { height: 14px; }
+}
+
+/* 自己共享中的状态卡 */
+.share-lobby-self-card {
+  position: relative;
+  aspect-ratio: 16 / 9;
+  background: var(--color-bg-secondary);
+  border: 1px solid var(--color-primary);
+  border-radius: var(--radius-lg);
+  display: flex; flex-direction: column;
+  align-items: center; justify-content: center; gap: 10px;
+  color: var(--color-text-secondary);
+}
+.share-lobby-self-card .slsc-icon {
+  width: 56px; height: 56px;
+  border-radius: var(--radius-full);
+  background: var(--color-primary-dim);
+  color: var(--color-primary);
+  display: flex; align-items: center; justify-content: center;
+}
+.share-lobby-self-card .slsc-name {
+  font-size: var(--text-sm); font-weight: var(--weight-medium);
+  color: var(--color-text-primary);
+}
+.share-lobby-self-card .slsc-tag { font-size: var(--text-xs); color: var(--color-text-muted); }
 
 /* Control bar */
 .lobby-controls {
@@ -1607,6 +1689,95 @@ video.lobby-tile-video { transform: scaleX(-1); /* 本地预览镜像 */ }
   overflow: hidden;
   animation: slide-up 0.2s ease;
 }
+
+/* ============================================================
+   Screen / Audio Share Source Picker（Electron）
+   ============================================================ */
+
+.source-picker-overlay {
+  position: fixed; inset: 0; z-index: 9000;
+  background: var(--color-bg-overlay);
+  display: none; align-items: center; justify-content: center;
+}
+
+.source-picker-card {
+  width: 640px; max-width: 90vw;
+  max-height: 80vh;
+  background: var(--color-bg-elevated);
+  border: 1px solid var(--color-border-light);
+  border-radius: var(--radius-xl);
+  box-shadow: var(--shadow-modal);
+  display: flex; flex-direction: column;
+  overflow: hidden;
+}
+
+.sp-header {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 14px 18px;
+  border-bottom: 1px solid var(--color-border);
+}
+.sp-title {
+  font-size: var(--text-base); font-weight: var(--weight-semibold);
+  color: var(--color-text-primary);
+}
+.sp-close {
+  width: 28px; height: 28px;
+  border: none; background: transparent;
+  color: var(--color-text-muted);
+  font-size: 20px; line-height: 1;
+  cursor: pointer; border-radius: var(--radius-sm);
+}
+.sp-close:hover { background: var(--color-bg-hover); color: var(--color-text-primary); }
+
+.sp-grid {
+  flex: 1; overflow-y: auto;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+  gap: 12px;
+  padding: 16px;
+}
+
+.sp-item {
+  display: flex; flex-direction: column; gap: 8px;
+  padding: 8px;
+  background: var(--color-bg-secondary);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  cursor: pointer;
+  transition: border-color var(--transition-fast), background var(--transition-fast);
+}
+.sp-item:hover {
+  border-color: var(--color-primary);
+  background: var(--color-bg-hover);
+}
+.sp-thumb {
+  width: 100%; aspect-ratio: 16 / 9;
+  object-fit: cover;
+  border-radius: var(--radius-sm);
+  background: var(--color-bg-base);
+}
+.sp-thumb-empty {
+  display: flex; align-items: center; justify-content: center;
+  font-size: 28px;
+}
+.sp-name {
+  font-size: var(--text-xs); color: var(--color-text-secondary);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+
+.sp-footer {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 12px;
+  padding: 12px 18px;
+  border-top: 1px solid var(--color-border);
+}
+.sp-audio-opt {
+  display: flex; align-items: center; gap: 8px;
+  font-size: var(--text-sm); color: var(--color-text-secondary);
+  cursor: pointer;
+  user-select: none;
+}
+.sp-audio-opt input { accent-color: var(--color-primary); }
 
 .emoji-categories {
   display: flex; flex-shrink: 0;

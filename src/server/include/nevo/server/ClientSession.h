@@ -131,6 +131,16 @@ public:
      */
     void sendVoiceFrameTcp(const std::vector<uint8_t>& payload);
 
+    /**
+     * @brief 通过本会话的 TCP 连接下发视频帧（TCP_VIDEO_FRAME_TYPE）
+     *
+     * 外网/NAT 场景（frp 内网穿透）UDP 回程不可靠，
+     * 中继把视频/屏幕共享/音频共享帧经接收者的 TCP 控制连接下发。
+     *
+     * @param payload 已用接收者密钥加密的帧（2B 头长 + protobuf 头 + 密文）
+     */
+    void sendVideoFrameTcp(const std::vector<uint8_t>& payload);
+
     // ============================================================
     // UDP 端点管理
     // ============================================================

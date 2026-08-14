@@ -105,6 +105,10 @@ TCP_MAX_PAYLOAD_SIZE = 1024 * 1024
 # 外网/NAT 场景（frp 内网穿透）UDP 回程不可靠，媒体帧经 TCP 控制连接传输
 TCP_VOICE_FRAME_TYPE = 0xFF
 
+# TCP 视频帧类型（与服务端 TcpVoiceTunnel::TCP_VIDEO_FRAME_TYPE 一致）
+# 视频/屏幕共享/音频共享帧共用（0xFE 与语音 0xFF 区分）
+TCP_VIDEO_FRAME_TYPE = 0xFE
+
 # ============================================================
 # 文件传输数据通道常量
 # ============================================================
@@ -236,6 +240,9 @@ class NevoClient:
         # TCP 语音帧到达（外网/NAT 场景媒体走 TCP 控制连接）：
         # payload = 2B 头长 + protobuf 头 + 加密数据（与 UDP 语音包载荷一致）
         self.on_tcp_voice_frame: Optional[Callable[[bytes], None]] = None
+        # TCP 视频帧到达（视频/屏幕共享/音频共享，0xFE 帧类型）：
+        # payload 结构与语音帧一致（2B 头长 + VideoPacketHeader + 密文）
+        self.on_tcp_video_frame: Optional[Callable[[bytes], None]] = None
         self.on_admin_auth_result: Optional[Callable[[bool, str], None]] = None
         self.on_admin_action_result: Optional[Callable[[bool, str], None]] = None
         self.on_file_upload_response: Optional[Callable[[int, bool, str], None]] = None
@@ -546,6 +553,8 @@ class NevoClient:
                 if self._session_key:
                     video_engine.set_session_key(self._session_key)
                 video_engine.set_user_info(self._user_id, 0)
+                # 注入本客户端引用：视频帧 TCP 隧道双发 + 0xFE 接收回调
+                video_engine.set_client(self)
                 video_engine.start_receive()
 
             with self._lock:
@@ -706,12 +715,20 @@ class NevoClient:
         媒体帧随登录同一条 TCP 连接传输，回程天然可靠。
         payload = 2B 头长 + protobuf 头 + 加密数据（与 UDP 语音包载荷一致）。
         """
+        self.send_media_frame_tcp(payload, TCP_VOICE_FRAME_TYPE)
+
+    def send_media_frame_tcp(self, payload: bytes, frame_type: int = TCP_VOICE_FRAME_TYPE):
+        """通过 TCP 控制连接发送媒体帧（语音 0xFF / 视频 0xFE）。
+
+        frame_type 区分语音与视频（视频/屏幕共享/音频共享共用 0xFE）。
+        payload = 2B 头长 + protobuf 头 + 加密数据（与对应 UDP 包载荷一致）。
+        """
         if not self._sock or not self._connected:
             return
         if len(payload) > TCP_MAX_PAYLOAD_SIZE:
             return
         try:
-            header = struct.pack(">III", len(payload), TCP_VOICE_FRAME_TYPE, 0)
+            header = struct.pack(">III", len(payload), frame_type, 0)
             with self._send_lock:
                 self._sock.sendall(header + payload)
         except Exception:
@@ -1439,6 +1456,14 @@ class NevoClient:
                                 self.on_tcp_voice_frame(payload)
                             except Exception as e:
                                 logger.debug("on_tcp_voice_frame error: %s", e)
+                        continue
+                    # TCP 视频帧（0xFE）：视频/屏幕共享/音频共享
+                    if msg_type == TCP_VIDEO_FRAME_TYPE:
+                        if self.on_tcp_video_frame:
+                            try:
+                                self.on_tcp_video_frame(payload)
+                            except Exception as e:
+                                logger.debug("on_tcp_video_frame error: %s", e)
                         continue
                     self._handle_message(msg_type, payload)
                 except ConnectionError:

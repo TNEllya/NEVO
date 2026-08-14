@@ -8,6 +8,16 @@ contextBridge.exposeInMainWorld('electronAPI', {
   onMaximizedChange: (callback) => {
     ipcRenderer.on('window-is-maximized', (_event, value) => callback(value));
   },
+  // 屏幕/音频共享：接收主进程枚举的显示源列表
+  onDisplayMediaSources: (callback) => {
+    const listener = (_event, sources) => callback(sources);
+    ipcRenderer.on('display-media-sources', listener);
+    return () => ipcRenderer.removeListener('display-media-sources', listener);
+  },
+  // 向主进程回传用户选择的源（sourceId 为空表示取消）
+  selectDisplaySource: (sourceId, withAudio) => {
+    ipcRenderer.send('display-media-select', sourceId, !!withAudio);
+  },
 });
 
 // Online updater API

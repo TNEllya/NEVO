@@ -264,6 +264,18 @@ void ServerCore::start() {
             return this->getClientSessionKey(user_id);
         });
 
+    // TCP 视频下发：接收者有活跃 TCP 会话时，视频/屏幕共享/音频共享
+    // 中继优先走 TCP 控制连接（外网/NAT/frp 场景 UDP 回程不可靠）
+    video_relay_->setTcpSenderCallback(
+        [this](UserId user_id, const std::vector<uint8_t>& payload) -> bool {
+            auto session = getClientSession(user_id);
+            if (session && session->isAuthenticated()) {
+                session->sendVideoFrameTcp(payload);
+                return true;
+            }
+            return false;
+        });
+
     boost::asio::co_spawn(io_ctx_,
         [this]() -> boost::asio::awaitable<void> {
             try {
@@ -1245,6 +1257,13 @@ void ServerCore::relayTcpVoicePacket(const uint8_t* data, uint32_t size, UserId 
     if (audio_relay_ && data && size > 0) {
         boost::asio::ip::udp::endpoint dummy_endpoint;
         audio_relay_->handleVoicePacket(data, size, dummy_endpoint, sender_id);
+    }
+}
+
+void ServerCore::relayTcpVideoPacket(const uint8_t* data, uint32_t size, UserId sender_id) {
+    if (video_relay_ && data && size > 0) {
+        boost::asio::ip::udp::endpoint dummy_endpoint;
+        video_relay_->handleVideoPacket(data, size, dummy_endpoint, sender_id);
     }
 }
 

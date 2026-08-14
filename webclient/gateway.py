@@ -41,7 +41,7 @@ else:
 
 # ---- NevoClient import (graceful fallback) ----
 try:
-    from nevo_client import NevoClient, ClientState, VideoCallState, VideoProfile
+    from nevo_client import NevoClient, ClientState, VideoCallState, VideoProfile, TCP_VIDEO_FRAME_TYPE
     from nevo_wire import ResultCode
     import nevo_client as _nc_probe
     CLIENT_AVAILABLE = True
@@ -61,6 +61,18 @@ try:
 except Exception as e:
     HAS_MEDIA = False
     print(f"[GATEWAY] Media libs not available: {e}")
+
+# ---- 系统音频捕获（WASAPI loopback，用于"音频共享"回退路径）----
+# Chromium 的 display-capture loopback 在部分设备/驱动上初始化失败
+# （NotReadableError: Could not start audio source），此时回退到网关进程
+# 内直接用 WASAPI loopback 采集系统音频（soundcard 已验证可用）。
+try:
+    import soundcard as _soundcard
+    HAS_LOOPBACK = True
+    print("[GATEWAY] soundcard (WASAPI loopback) loaded successfully")
+except Exception as e:
+    HAS_LOOPBACK = False
+    print(f"[GATEWAY] soundcard not available (loopback audio share disabled): {e}")
 
 
 # ============================================================
@@ -576,6 +588,17 @@ class ClientBridge:
                 c.send_screen_share_stop(channel_id)
                 return {"ok": True}
 
+            # ---- 系统音频捕获（WASAPI loopback 回退路径）----
+            elif action == "loopback_audio_start":
+                if self._media_bridge:
+                    return self._media_bridge.start_loopback_capture()
+                return {"ok": False, "error": "media bridge unavailable"}
+
+            elif action == "loopback_audio_stop":
+                if self._media_bridge:
+                    return self._media_bridge.stop_loopback_capture()
+                return {"ok": False, "error": "media bridge unavailable"}
+
             # ---- 媒体帧（浏览器 WebCodecs → UDP）----
             elif action == "media_frame":
                 if self._media_bridge:
@@ -745,7 +768,15 @@ class MediaBridge:
         # 服务端会把两条路径都中继过来（sequence_number 相同）。
         # 若不去重，浏览器收到 2 倍帧、抖动缓冲被灌满只能丢帧，语音卡顿。
         self._voice_seen = {}            # sender_id -> 最近已转发的序号
+        # 视频/屏幕共享/音频共享帧去重：(sender_id, seq, frag_idx) -> True
+        # 视频发送端对同一 NAL 的分片共用同一 seq，双路中继会重复投递，
+        # 必须按 (seq, frag_idx) 精确去重（语音的基线式去重不适用分片）。
+        self._video_seen = {}
         self._seen_lock = threading.Lock()
+        # 系统音频捕获（WASAPI loopback）：Chromium loopback 不可用时的回退路径
+        self._loopback_alive = False
+        self._loopback_thread = None
+        self._loopback_lock = threading.Lock()
 
     # ---- 静音 / 闭麦 ----
 
@@ -758,6 +789,53 @@ class MediaBridge:
         self._deafened = bool(deafened)
         if deafened:
             self._muted = True
+
+    # ---- 系统音频捕获（WASAPI loopback）----
+
+    def start_loopback_capture(self) -> dict:
+        """启动 WASAPI loopback 捕获线程，PCM 帧经 WS 推给浏览器编码。"""
+        if not HAS_LOOPBACK:
+            return {"ok": False, "error": "system audio capture unavailable"}
+        with self._loopback_lock:
+            if self._loopback_alive:
+                return {"ok": True}
+            self._loopback_alive = True
+            self._loopback_thread = threading.Thread(target=self._loopback_loop, daemon=True)
+            self._loopback_thread.start()
+        return {"ok": True}
+
+    def stop_loopback_capture(self) -> dict:
+        with self._loopback_lock:
+            self._loopback_alive = False
+            thread = self._loopback_thread
+            self._loopback_thread = None
+        if thread:
+            thread.join(timeout=2.0)
+        return {"ok": True}
+
+    def _loopback_loop(self):
+        """捕获默认输出设备的系统音频（48kHz 双声道 float32 interleaved），
+        每 20ms 一帧经 WS 推送，浏览器用 AudioEncoder 编码后走 stream='audio' 通道。"""
+        try:
+            import soundcard as sc
+            spk = sc.default_speaker()
+            mic = sc.get_microphone(id=spk.name, include_loopback=True)
+            with mic.recorder(samplerate=48000, channels=2) as rec:
+                while self._loopback_alive:
+                    data = rec.record(numframes=1920)  # 20ms @ 48k
+                    # numpy (1920, 2) float32 → interleaved little-endian bytes
+                    pcm = data.astype('<f4', copy=False).tobytes()
+                    self._send_media_event("loopback_audio", {
+                        "sample_rate": 48000,
+                        "channels": 2,
+                        "data": base64.b64encode(pcm).decode('ascii'),
+                    })
+        except Exception as e:
+            self._loopback_alive = False
+            traceback.print_exc()
+            self._send_media_event("loopback_audio_error", {
+                "message": f"System audio capture failed: {e}",
+            })
 
     # ---- 生命周期 ----
 
@@ -785,6 +863,11 @@ class MediaBridge:
         if self._client is not None:
             try:
                 self._client.on_tcp_voice_frame = self._on_tcp_voice_frame
+            except Exception:
+                pass
+            # 注册 TCP 视频帧回调（视频/屏幕共享/音频共享，0xFE）
+            try:
+                self._client.on_tcp_video_frame = self._on_tcp_video_frame
             except Exception:
                 pass
         # 复用登录前预创建的语音套接字；未预创建时（旧调用路径）再创建
@@ -936,10 +1019,14 @@ class MediaBridge:
 
     def send_video_frame(self, encoded_data, width, height, fps, frame_type, is_keyframe,
                          stream_type=0):
-        """将编码后的 H.264 NAL（或共享音频 Opus 帧）包装为 VideoPacketHeader + 加密 + UDP 发送。
-        NAL 分片：超过 1200 字节时拆分。
+        """将编码后的 H.264 NAL（或共享音频 Opus 帧）包装为 VideoPacketHeader + 加密。
+
+        TCP 隧道优先（外网/NAT 场景 UDP 回程不可靠，与语音同链路可靠），
+        同时 UDP 双发作为内网直连兜底（服务端中继按接收者情况选择 TCP 或 UDP 下发）。
+        NAL 分片：超过 1200 字节时拆分，同一 NAL 的所有分片共用同一 sequence_number
+        （接收端按 (sender, seq) 重组、按 (sender, seq, frag_idx) 双路去重）。
         stream_type: 0=Camera(1v1/大厅视频), 1=SharedAudio(应用音频共享), 2=ScreenVideo(屏幕共享)"""
-        if not self._video_sock or not self._server_video_addr or not self._crypto:
+        if not self._crypto:
             return
         try:
             # NAL 分片
@@ -951,9 +1038,12 @@ class MediaBridge:
                     for i in range(0, len(encoded_data), VIDEO_NAL_MAX_FRAGMENT)
                 ]
             fragment_total = len(fragments)
+            # 同一 NAL 的所有分片共用同一 seq（重组器按 (sender, seq) 聚合）
+            seq = self._video_seq
+            self._video_seq += 1
             for idx, frag in enumerate(fragments):
                 header = video_pb2.VideoPacketHeader()
-                header.sequence_number = self._video_seq
+                header.sequence_number = seq
                 header.sender_id = self._user_id
                 header.channel_id = self._channel_id
                 header.timestamp = int(time.time() * 1000) & 0xFFFFFFFF
@@ -964,9 +1054,8 @@ class MediaBridge:
                 header.height = height
                 header.fps = fps
                 header.call_id = self._call_id
-                header.tcp_tunnel = False
+                header.tcp_tunnel = True
                 header.stream_type = stream_type
-                self._video_seq += 1
                 header_bytes = header.SerializeToString()
                 # 视频使用相同的 encrypt（与 decrypt_simple 配对）
                 encrypted = self._crypto.encrypt(frag, header_bytes)
@@ -974,14 +1063,21 @@ class MediaBridge:
                     continue
                 header_len_prefix = struct.pack('<H', len(header_bytes))
                 packet = header_len_prefix + header_bytes + encrypted
-                if len(packet) > VIDEO_UDP_MAX_PACKET_SIZE:
-                    continue
-                try:
-                    self._video_sock.sendto(
-                        packet,
-                        self._resolve_sendto(self._video_sock, self._server_video_addr))
-                except Exception:
-                    pass
+                # TCP 隧道发送（外网/NAT 可靠路径，0xFE 帧类型）
+                if self._client is not None:
+                    try:
+                        self._client.send_media_frame_tcp(packet, TCP_VIDEO_FRAME_TYPE)
+                    except Exception:
+                        pass
+                # UDP 兜底（内网直连场景）
+                if (self._video_sock and self._server_video_addr
+                        and len(packet) <= VIDEO_UDP_MAX_PACKET_SIZE):
+                    try:
+                        self._video_sock.sendto(
+                            packet,
+                            self._resolve_sendto(self._video_sock, self._server_video_addr))
+                    except Exception:
+                        pass
         except Exception:
             pass
 
@@ -1056,6 +1152,24 @@ class MediaBridge:
             self._voice_seen[sender_id] = seq
             return False
 
+    def _is_duplicate_video(self, sender_id, seq, fragment_index):
+        """视频/屏幕共享/音频共享帧 TCP/UDP 双路去重：(sender_id, seq, frag_idx)。
+
+        发送端对同一 NAL 的每个分片使用同一 seq、不同 frag_idx，
+        双路中继会重复投递同一分片，必须精确到分片去重。
+        有界集合（防止长时间运行内存膨胀）；不采用语音的基线式判断
+        （视频分片乱序到达时基线式会把后续分片误判为重复）。
+        """
+        key = (int(sender_id), int(seq), int(fragment_index))
+        with self._seen_lock:
+            if key in self._video_seen:
+                return True
+            self._video_seen[key] = True
+            if len(self._video_seen) > 8192:
+                for k in list(self._video_seen)[:4096]:
+                    del self._video_seen[k]
+            return False
+
     def reset_sender(self, sender_id):
         """发送端会话重建（对端重启软件/重新入频道）后重置其去重基线，
         并清空其视频分片重组缓冲，避免新旧会话的相同序号分片被混拼。"""
@@ -1101,6 +1215,47 @@ class MediaBridge:
                     "sender_id": header.sender_id,
                     "data": base64.b64encode(plaintext).decode('ascii'),
                 })
+        except Exception:
+            pass
+
+    def _on_tcp_video_frame(self, payload: bytes):
+        """接收 TCP 视频帧（0xFE：视频/屏幕共享/音频共享经 TCP 控制连接下发）。
+
+        外网/NAT 场景（frp 内网穿透）UDP 回程不可靠，视频帧随 TCP 控制
+        连接到达，解析逻辑与 UDP 视频包一致（2B 头长 + VideoPacketHeader + 密文）。
+        """
+        if not self._alive or not self._crypto:
+            return
+        try:
+            if len(payload) < 2:
+                return
+            header_size = struct.unpack_from('<H', payload, 0)[0]
+            if header_size == 0 or 2 + header_size > len(payload):
+                return
+            header = video_pb2.VideoPacketHeader()
+            header.ParseFromString(payload[2:2 + header_size])
+            if header.sender_id == 0:
+                return
+            payload_body = payload[2 + header_size:]
+            header_aad = payload[2:2 + header_size]
+            plaintext = self._crypto.decrypt_simple(payload_body, header_aad)
+            if plaintext is None or len(plaintext) == 0:
+                return
+            # TCP/UDP 双路去重（与 UDP 视频路径共享去重状态）
+            if self._is_duplicate_video(header.sender_id, header.sequence_number,
+                                        header.fragment_index):
+                return
+            # 闭麦：不播放共享音频（视频画面照常转发）
+            if self._deafened and header.stream_type == 1:
+                return
+            if header.fragment_total <= 1:
+                self._send_video_frame_event(header, plaintext)
+            else:
+                nal = self._reassembler.add_fragment(
+                    header.sender_id, header.sequence_number,
+                    header.fragment_index, header.fragment_total, plaintext)
+                if nal is not None:
+                    self._send_video_frame_event(header, nal)
         except Exception:
             pass
 
@@ -1209,6 +1364,10 @@ class MediaBridge:
                     continue
                 # 空载荷不转发（与语音路径一致，避免解码器进入错误状态）
                 if len(plaintext) == 0:
+                    continue
+                # TCP/UDP 双路去重（发送端同时走 TCP 隧道与 UDP，中继会重复投递）
+                if self._is_duplicate_video(header.sender_id, header.sequence_number,
+                                            header.fragment_index):
                     continue
                 # 闭麦：不播放远端音频（含应用音频共享流）
                 if self._deafened:

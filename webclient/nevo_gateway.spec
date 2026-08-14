@@ -19,6 +19,8 @@ a = Analysis(
         'voice_crypto',
         'proto', 'proto.voice_pb2', 'proto.video_pb2',
         'proto.control_pb2', 'proto.common_pb2',
+        # WASAPI loopback 系统音频捕获（音频共享回退路径）
+        'soundcard', 'soundcard.wasapi', 'soundcard.mediafoundation',
     ],
     hookspath=[],
     hooksconfig={},

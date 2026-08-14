@@ -68,12 +68,31 @@ void VideoRelay::setSessionKeyQuery(VideoSessionKeyQuery query) {
     session_key_query_ = std::move(query);
 }
 
+void VideoRelay::setTcpSenderCallback(VideoTcpSenderCallback cb) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    tcp_sender_callback_ = std::move(cb);
+}
+
 // ============================================================
 // 视频包处理 (核心转发逻辑)
 // ============================================================
 
 void VideoRelay::handleVideoPacket(const uint8_t* data, uint32_t size,
                                     const boost::asio::ip::udp::endpoint& sender) {
+    // UDP 路径：发送者身份必须从映射表解析（不信任包头中的 sender_id）
+    relayVideoPacket(data, size, sender, UserId());
+}
+
+void VideoRelay::handleVideoPacket(const uint8_t* data, uint32_t size,
+                                    const boost::asio::ip::udp::endpoint& sender,
+                                    UserId known_sender_id) {
+    // TCP 隧道路径：身份来自已认证的 TCP 会话
+    relayVideoPacket(data, size, sender, known_sender_id);
+}
+
+void VideoRelay::relayVideoPacket(const uint8_t* data, uint32_t size,
+                                  const boost::asio::ip::udp::endpoint& sender,
+                                  UserId known_sender_id) {
     packets_received_.fetch_add(1);
 
     if (!data || size < 2) {
@@ -110,31 +129,47 @@ void VideoRelay::handleVideoPacket(const uint8_t* data, uint32_t size,
     UserId sender_id;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        auto mapped = findUserByEndpointLocked(sender);
-        if (!mapped) {
-            // 未知端点：若包头携带 sender_id，走"解密认证自动注册"
-            // （NAT/frp 穿透场景端点会变化）——能使用该用户会话密钥解密
-            // = 持有密钥 = 身份可信，认证通过后才建立端点映射。
-            if (!header_sender_id) {
-                NEVO_LOG_WARN("video_relay", "RX pkt: endpoint {}:{} not mapped and no header sender_id, dropping",
-                              sender.address().to_string(), sender.port());
-                ++packets_dropped_;
-                return;
-            }
-            need_crypto_auth = true;
-            sender_id = header_sender_id;
-        } else {
-            sender_id = *mapped;
+        if (known_sender_id) {
+            // TCP 隧道路径：身份来自已认证会话，无需端点映射/解密认证
+            sender_id = known_sender_id;
             if (header_sender_id && header_sender_id != sender_id) {
-                NEVO_LOG_WARN("video_relay", "RX pkt: header sender_id={} != mapped user={}, dropping",
+                NEVO_LOG_WARN("video_relay", "RX pkt: header sender_id={} != authenticated user={}, dropping",
                               header_sender_id.value, sender_id.value);
                 ++packets_dropped_;
                 return;
             }
             if (!header_sender_id) {
-                // 包头无 sender_id，用映射身份回填（供接收方识别）
+                // 包头无 sender_id，用会话身份回填（供接收方识别）
                 sender_resolved = true;
                 header.set_sender_id(sender_id.value);
+            }
+        } else {
+            auto mapped = findUserByEndpointLocked(sender);
+            if (!mapped) {
+                // 未知端点：若包头携带 sender_id，走"解密认证自动注册"
+                // （NAT/frp 穿透场景端点会变化）——能使用该用户会话密钥解密
+                // = 持有密钥 = 身份可信，认证通过后才建立端点映射。
+                if (!header_sender_id) {
+                    NEVO_LOG_WARN("video_relay", "RX pkt: endpoint {}:{} not mapped and no header sender_id, dropping",
+                                  sender.address().to_string(), sender.port());
+                    ++packets_dropped_;
+                    return;
+                }
+                need_crypto_auth = true;
+                sender_id = header_sender_id;
+            } else {
+                sender_id = *mapped;
+                if (header_sender_id && header_sender_id != sender_id) {
+                    NEVO_LOG_WARN("video_relay", "RX pkt: header sender_id={} != mapped user={}, dropping",
+                                  header_sender_id.value, sender_id.value);
+                    ++packets_dropped_;
+                    return;
+                }
+                if (!header_sender_id) {
+                    // 包头无 sender_id，用映射身份回填（供接收方识别）
+                    sender_resolved = true;
+                    header.set_sender_id(sender_id.value);
+                }
             }
         }
     }
@@ -213,7 +248,8 @@ void VideoRelay::handleVideoPacket(const uint8_t* data, uint32_t size,
         return;
     }
 
-    if (!udp_socket_ || !io_ctx_) {
+    // 无 TCP 下发通道且无 UDP 能力时无法中继（TCP 隧道场景允许无 UDP socket）
+    if (!tcp_sender_callback_ && (!udp_socket_ || !io_ctx_)) {
         ++packets_dropped_;
         return;
     }
@@ -331,6 +367,11 @@ void VideoRelay::handleVideoPacket(const uint8_t* data, uint32_t size,
             continue;
         }
         UserId receiver_id = *receiver_id_opt;
+        // 不转发给发送者自身（UDP 上行按端点键排除，TCP 上行 dummy 端点
+        // 无法按端点排除，必须按用户 ID 排除，否则发送端收到自回声）
+        if (receiver_id == sender_id) {
+            continue;
+        }
 
         std::vector<uint8_t> packet_to_send;
 
@@ -369,6 +410,26 @@ void VideoRelay::handleVideoPacket(const uint8_t* data, uint32_t size,
         NEVO_LOG_INFO("video_relay", "FWD to receiver_id={} at {}: pkt_size={}", 
                        receiver_id.value, target_str, data_copy->size());
 
+        // 优先通过接收者的 TCP 控制连接下发（外网/NAT/frp 场景 UDP 回程不可靠，
+        // TCP 回程与登录同链路，已验证可靠）；回调返回 false 时回退 UDP。
+        if (tcp_sender_callback_) {
+            bool sent = false;
+            try {
+                sent = tcp_sender_callback_(receiver_id, *data_copy);
+            } catch (const std::exception& e) {
+                NEVO_LOG_WARN("video_relay", "TCP video send callback exception for user_id={}: {}",
+                              receiver_id.value, e.what());
+            }
+            if (sent) {
+                ++fwd_count;
+                continue;
+            }
+        }
+
+        if (!udp_socket_ || !io_ctx_) {
+            NEVO_LOG_WARN("video_relay", "FWD SKIP: no UDP channel for receiver_id={}", receiver_id.value);
+            continue;
+        }
         boost::asio::co_spawn(*io_ctx_,
             [this, data_copy, peer_endpoint, target_str, receiver_id]() -> boost::asio::awaitable<void> {
                 auto ec = co_await udp_socket_->asyncSendTo(

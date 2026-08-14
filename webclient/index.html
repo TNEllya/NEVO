@@ -105,6 +105,11 @@
       <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="23 7 16 12 23 17 23 7"/><rect x="1" y="5" width="15" height="14" rx="2" ry="2"/></svg>
       <span class="rail-badge" id="lobby-entry-badge" style="display:none;">0</span>
     </div>
+    <!-- Share lobby entry (left rail, below video lobby) -->
+    <div class="rail-item" data-i18n-title="共享大厅" id="share-lobby-entry">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/><polygon points="10 9 16 12 10 15 10 9"/></svg>
+      <span class="rail-badge" id="share-lobby-entry-badge" style="display:none;">0</span>
+    </div>
     <div class="rail-spacer"></div>
     <div class="rail-item" data-i18n-title="设置" data-rail="settings">
       <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
@@ -333,6 +338,48 @@
       <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/></svg>
     </button>
     <button class="lobby-ctrl-btn leave" id="lobby-leave" data-i18n-title="离开大厅">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.68 13.31a16 16 0 0 0 3.41 2.6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7 2 2 0 0 1 1.72 2v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91"/></svg>
+    </button>
+  </div>
+</div>
+
+<!-- ============================================================
+     Page: Share Lobby（频道内屏幕/音频共享集中展示）
+     ============================================================ -->
+<div class="page" id="page-share-lobby">
+  <div class="lobby-vignette"></div>
+
+  <!-- Top bar -->
+  <div class="lobby-header">
+    <div class="lobby-header-left">
+      <div class="lobby-back" id="share-lobby-back" data-i18n-title="返回主页">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="19" y1="12" x2="5" y2="12"/><polyline points="12 19 5 12 12 5"/></svg>
+      </div>
+      <div class="lobby-title-block">
+        <div class="lobby-title" data-i18n="共享大厅">共享大厅</div>
+        <div class="lobby-subtitle" id="share-lobby-subtitle">—</div>
+      </div>
+    </div>
+    <div class="lobby-header-right">
+      <div class="lobby-badge-secure">
+        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="var(--color-primary)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+        <span data-i18n="E2E 加密">E2E 加密</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- Share grid：屏幕共享 tile（media 管理）+ 音频共享卡（app 渲染） -->
+  <div class="lobby-grid share-lobby-grid custom-scrollbar" id="share-lobby-grid"></div>
+
+  <!-- Control bar -->
+  <div class="lobby-controls">
+    <button class="lobby-ctrl-btn inactive" id="share-lobby-screen" data-i18n-title="屏幕共享">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/><polygon points="10 9 16 12 10 15 10 9"/></svg>
+    </button>
+    <button class="lobby-ctrl-btn inactive" id="share-lobby-audio" data-i18n-title="音频共享">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>
+    </button>
+    <button class="lobby-ctrl-btn leave" id="share-lobby-leave" data-i18n-title="离开大厅">
       <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.68 13.31a16 16 0 0 0 3.41 2.6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7 2 2 0 0 1 1.72 2v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91"/></svg>
     </button>
   </div>
@@ -691,6 +738,26 @@
     <button class="emoji-cat" data-cat="symbols">❤️</button>
   </div>
   <div class="emoji-grid" id="emoji-grid"></div>
+</div>
+
+<!-- ============================================================
+     Screen / Audio Share Source Picker (Electron)
+     ============================================================ -->
+<div class="source-picker-overlay" id="source-picker-overlay" style="display:none;">
+  <div class="source-picker-card slide-up">
+    <div class="sp-header">
+      <span class="sp-title" id="sp-title" data-i18n="选择要共享的内容">选择要共享的内容</span>
+      <button class="sp-close" id="sp-close">×</button>
+    </div>
+    <div class="sp-grid" id="sp-grid"></div>
+    <div class="sp-footer">
+      <label class="sp-audio-opt" id="sp-audio-opt">
+        <input type="checkbox" id="sp-audio-check">
+        <span data-i18n="同时共享系统音频">同时共享系统音频</span>
+      </label>
+      <button class="nevo-btn" id="sp-cancel" data-i18n="取消">取消</button>
+    </div>
+  </div>
 </div>
 
 <!-- Toast container -->

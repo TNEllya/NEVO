@@ -132,6 +132,14 @@ void ClientSession::start() {
             }
             return;
         }
+        if (msg_type == TCP_VIDEO_FRAME_TYPE) {
+            // 视频/屏幕共享/音频共享帧（TCP 隧道，外网/NAT 场景 UDP 不可靠的兜底）
+            if (authenticated_ && user_.id() && server_core_) {
+                server_core_->relayTcpVideoPacket(
+                    data.data(), static_cast<uint32_t>(data.size()), user_.id());
+            }
+            return;
+        }
         handleControlMessage(std::move(data), msg_type, request_id);
     };
 
@@ -244,6 +252,35 @@ void ClientSession::sendVoiceFrameTcp(const std::vector<uint8_t>& payload) {
                 TCP_VOICE_FRAME_TYPE, 0);
             if (ec) {
                 NEVO_LOG_TRACE("server", "TCP voice send failed for user {}: {}",
+                               self->user_.id().value, ec.message());
+            }
+        },
+        boost::asio::detached);
+}
+
+// ============================================================
+// TCP 视频下发（外网/NAT 场景：UDP 回程不可靠，媒体走 TCP 控制连接）
+// ============================================================
+
+void ClientSession::sendVideoFrameTcp(const std::vector<uint8_t>& payload) {
+    if (!tcp_conn_ || !tcp_conn_->isConnected()) {
+        return;
+    }
+    if (!authenticated_ || !user_.id()) {
+        return;
+    }
+
+    auto& io_ctx = static_cast<boost::asio::io_context&>(
+        tcp_conn_->socket().get_executor().context());
+
+    auto self = shared_from_this();
+    boost::asio::co_spawn(io_ctx,
+        [self, payload]() -> boost::asio::awaitable<void> {
+            auto ec = co_await self->tcp_conn_->asyncSend(
+                payload.data(), static_cast<uint32_t>(payload.size()),
+                TCP_VIDEO_FRAME_TYPE, 0);
+            if (ec) {
+                NEVO_LOG_TRACE("server", "TCP video send failed for user {}: {}",
                                self->user_.id().value, ec.message());
             }
         },
@@ -507,14 +544,8 @@ void ClientSession::handleLogin(const control::ControlMessage& msg, uint32_t req
     user_.setStatus(UserStatus::Online);
     authenticated_ = true;
 
-    // 将用户加入默认频道
-    if (channel_mgr_) {
-        Channel* default_ch = channel_mgr_->getDefaultChannel();
-        if (default_ch) {
-            channel_mgr_->moveUserToChannel(user_id, default_ch->id());
-            user_.setCurrentChannel(default_ch->id());
-        }
-    }
+    // 登录后默认处于无频道状态（不自动加入默认频道/Lobby），
+    // 由客户端显式 join_channel 选择频道；语音/文字中继仅在加入频道后生效。
 
     // 提取并保存客户端公钥（Curve25519 公钥长度为 32 字节）
     static constexpr size_t CRYPTO_BOX_PUBLICKEYBYTES = 32;
@@ -737,17 +768,15 @@ void ClientSession::handleLeaveChannel(const control::ControlMessage& msg, uint3
     ChannelId old_channel = user_.currentChannel();
 
     if (channel_mgr_) {
-        // 离开当前频道，移回默认频道
-        Channel* default_ch = channel_mgr_->getDefaultChannel();
-        if (default_ch) {
-            channel_mgr_->moveUserToChannel(user_.id(), default_ch->id());
-            user_.setCurrentChannel(default_ch->id());
+        // 真正离开频道：移除频道成员并回到无频道状态
+        // （不自动移回默认频道——客户端登录后默认无频道，加入/离开均由用户显式操作）
+        channel_mgr_->removeUserFromChannel(user_.id());
+        user_.setCurrentChannel(ChannelId(0));
 
-            // Update AudioRelay channel mapping
-            if (server_core_) {
-                server_core_->updateAudioRelayChannel(user_.id(), default_ch->id());
-                server_core_->updateVideoRelayChannel(user_.id(), default_ch->id());
-            }
+        // Update AudioRelay channel mapping（频道 0 = 无频道，媒体包被 fail-closed 拒绝）
+        if (server_core_) {
+            server_core_->updateAudioRelayChannel(user_.id(), ChannelId(0));
+            server_core_->updateVideoRelayChannel(user_.id(), ChannelId(0));
         }
     }
 

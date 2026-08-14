@@ -64,9 +64,14 @@
     screenSharing: false,
     // Audio share (应用音频共享)
     audioSharing: false,
+    // 屏幕共享勾选"同时共享系统音频"：暂存标记（源选择浮层勾选）+ 生效标记
+    pendingShareAudio: false,
+    screenShareAudio: false,
     // Video lobby (Teams-style meeting room)
     videoLobbyActive: false,
     lobbyCamOn: false,
+    // Share lobby（频道内屏幕/音频共享集中展示）
+    shareLobbyActive: false,
     // File list
     fileList: [],
     // Server quick access
@@ -231,6 +236,15 @@
       case 'audio_share_frame':
         if (window.NevoMedia) window.NevoMedia.handleAudioShareFrame(data);
         break;
+      case 'loopback_audio':
+        if (window.NevoMedia) window.NevoMedia.handleLoopbackAudio(data);
+        break;
+      case 'loopback_audio_error':
+        if (window.NevoMedia) window.NevoMedia.stopAudioShare();
+        state.audioSharing = false;
+        updateShareButtons();
+        toast(data.message || t('系统音频捕获不可用'), 'error');
+        break;
     }
   }
 
@@ -262,6 +276,11 @@
         stopLobbyCamera();
         state.videoLobbyActive = false;
         if (window.NevoMedia) window.NevoMedia.clearLobbyVideoTargets();
+      }
+      if (state.shareLobbyActive) {
+        state.shareLobbyActive = false;
+        stopShareLobbyTimer();
+        if (window.NevoMedia) window.NevoMedia.setShareLobbyGrid(null);
       }
       showPage('page-connect');
     } else if (newState === 'connected') {
@@ -926,12 +945,37 @@
       vcBtn.classList.toggle('active', !!state.screenSharing);
       vcBtn.classList.toggle('inactive', !state.screenSharing);
     }
+    const sls = $('share-lobby-screen');
+    if (sls) {
+      sls.classList.toggle('active', !!state.screenSharing);
+      sls.classList.toggle('inactive', !state.screenSharing);
+    }
+    const sla = $('share-lobby-audio');
+    if (sla) {
+      sla.classList.toggle('active', !!state.audioSharing);
+      sla.classList.toggle('inactive', !state.audioSharing);
+    }
+  }
+
+  // 共享错误 → 用户可读提示（Electron/浏览器错误码转中文）
+  function shareErrorText(e) {
+    const msg = (e && (e.message || e.name)) || '';
+    if (/notsupported|not supported|unsupported/i.test(msg)) return t('当前环境不支持屏幕/音频共享');
+    if (/notreadable|could not start audio|audio source/i.test(msg)) return t('系统音频捕获不可用，请检查默认播放设备');
+    if (/notallowed|permission|denied/i.test(msg)) return t('已取消共享');
+    return msg;
   }
 
   async function toggleScreenShare() {
     if (state.screenSharing) {
       if (window.NevoMedia) window.NevoMedia.stopScreenShare();
       state.screenSharing = false;
+      // 屏幕共享附带的系统音频一并停止
+      if (state.screenShareAudio) {
+        state.screenShareAudio = false;
+        if (window.NevoMedia) window.NevoMedia.stopAudioShare();
+        state.audioSharing = false;
+      }
       await sendCommand('screen_share_stop', { channel_id: state.currentChannelId });
       updateShareButtons();
       toast(t('屏幕共享') + ' OFF', 'info');
@@ -940,6 +984,20 @@
       try {
         if (window.NevoMedia) await window.NevoMedia.startScreenShare();
         state.screenSharing = true;
+        // 用户在源选择浮层勾选了"同时共享系统音频"：
+        // 本机 Chromium loopback 不可用，统一走网关 WASAPI 捕获回退；
+        // 音频启动失败不阻断屏幕共享（画面照常，仅提示）
+        if (state.pendingShareAudio) {
+          state.pendingShareAudio = false;
+          try {
+            if (window.NevoMedia) await window.NevoMedia.startGatewayLoopbackShare();
+            state.screenShareAudio = true;
+            state.audioSharing = true;
+          } catch (e2) {
+            console.error('[APP] System audio share failed:', e2);
+            toast(t('音频共享') + ': ' + shareErrorText(e2), 'error');
+          }
+        }
         await sendCommand('screen_share_start', {
           channel_id: state.currentChannelId,
           source_type: 0, source_title: 'Screen',
@@ -948,7 +1006,8 @@
         updateShareButtons();
         toast(t('屏幕共享') + ' ON', 'success');
       } catch (e) {
-        toast(t('屏幕共享') + ': ' + (e.message || e.name), 'error');
+        state.pendingShareAudio = false;
+        toast(t('屏幕共享') + ': ' + shareErrorText(e), 'error');
       }
     }
   }
@@ -957,6 +1016,7 @@
     if (state.audioSharing) {
       if (window.NevoMedia) window.NevoMedia.stopAudioShare();
       state.audioSharing = false;
+      state.screenShareAudio = false; // 若是屏幕共享附带的系统音频，一并复位标记
       updateShareButtons();
       toast(t('音频共享') + ' OFF', 'info');
     } else {
@@ -971,7 +1031,7 @@
         updateShareButtons();
         toast(t('音频共享') + ' ON', 'success');
       } catch (e) {
-        toast(t('音频共享') + ': ' + (e.message || e.name), 'error');
+        toast(t('音频共享') + ': ' + shareErrorText(e), 'error');
       }
     }
   }
@@ -984,8 +1044,199 @@
       if (window.NevoMedia && data.user_id) {
         window.NevoMedia.removeShareTarget(Number(data.user_id));
       }
+      if (state.shareLobbyActive) { renderShareLobbyGrid(); updateShareLobbySubtitle(); }
+      updateShareEntryBadge();
     }
   }
+
+  // ============================================================
+  // 显示源选择浮层（Electron 屏幕/音频共享）
+  // 主进程枚举屏幕/窗口后推送至此，用户点击后回传选择结果
+  // ============================================================
+
+  function showSourcePicker(sources) {
+    const overlay = $('source-picker-overlay');
+    const grid = $('sp-grid');
+    if (!overlay || !grid) return;
+    grid.innerHTML = '';
+    const all = sources || [];
+    const items = all.filter(s => s.isScreen).concat(all.filter(s => !s.isScreen));
+    if (items.length === 0) {
+      toast(t('未找到可共享的屏幕或窗口'), 'error');
+      return;
+    }
+    for (const src of items) {
+      const item = el('div', { class: 'sp-item', 'data-source-id': src.id }, [
+        src.thumbnail
+          ? el('img', { class: 'sp-thumb', src: src.thumbnail, alt: '' })
+          : el('div', { class: 'sp-thumb sp-thumb-empty' }, '🖥'),
+        el('span', { class: 'sp-name' }, src.name),
+      ]);
+      item.addEventListener('click', () => {
+        const withAudio = $('sp-audio-check') ? $('sp-audio-check').checked : false;
+        // 屏幕共享勾选"同时共享系统音频"：暂存标记，getDisplayMedia 成功后走网关回退
+        state.pendingShareAudio = withAudio;
+        hideSourcePicker();
+        if (window.electronAPI && window.electronAPI.selectDisplaySource) {
+          window.electronAPI.selectDisplaySource(src.id, withAudio);
+        }
+      });
+      grid.appendChild(item);
+    }
+    overlay.style.display = 'flex';
+  }
+
+  function hideSourcePicker() {
+    const overlay = $('source-picker-overlay');
+    if (overlay) overlay.style.display = 'none';
+  }
+
+  // ============================================================
+  // Share Lobby（共享大厅：频道内屏幕/音频共享集中展示）
+  // 屏幕共享画面 tile 由 media.js 渲染进大厅网格；
+  // 音频共享者以状态卡展示（无画面）；自己共享时显示本地状态卡。
+  // ============================================================
+
+  let shareLobbyTimer = null;
+
+  function enterShareLobby() {
+    if (!state.inChannel) { toast(t('请先加入频道'), 'info', 2000); return; }
+    state.shareLobbyActive = true;
+    showPage('page-share-lobby');
+    if (window.NevoMedia) window.NevoMedia.setShareLobbyGrid($('share-lobby-grid'));
+    updateShareLobbySubtitle();
+    updateShareEntryBadge();
+    renderShareLobbyGrid();
+    updateShareButtons();
+    startShareLobbyTimer();
+  }
+
+  function leaveShareLobby() {
+    state.shareLobbyActive = false;
+    stopShareLobbyTimer();
+    if (window.NevoMedia) window.NevoMedia.setShareLobbyGrid(null);
+    showPage('page-main');
+    updateShareEntryBadge();
+  }
+
+  function updateShareLobbySubtitle() {
+    const sub = $('share-lobby-subtitle');
+    if (!sub) return;
+    const media = window.NevoMedia;
+    const screenN = (media ? media.state.shareTargets.size : 0) + (state.screenSharing ? 1 : 0);
+    const audioN = (media ? media.state.audioShareUsers.size : 0) + (state.audioSharing ? 1 : 0);
+    sub.textContent = state.inChannel
+      ? `${t('语音频道')} / ${state.currentChannelName || '—'} · ${t('正在共享')} ${screenN + audioN} ${t('人')}`
+      : '—';
+  }
+
+  function updateShareEntryBadge() {
+    const badge = $('share-lobby-entry-badge');
+    if (!badge) return;
+    if (state.inChannel) {
+      const media = window.NevoMedia;
+      const n = (media ? media.state.shareTargets.size : 0) + (media ? media.state.audioShareUsers.size : 0)
+        + (state.screenSharing ? 1 : 0) + (state.audioSharing ? 1 : 0);
+      badge.textContent = n;
+      badge.style.display = n > 0 ? 'flex' : 'none';
+    } else {
+      badge.style.display = 'none';
+    }
+  }
+
+  function renderShareLobbyGrid() {
+    const grid = $('share-lobby-grid');
+    if (!grid) return;
+    const now = Date.now();
+    const media = window.NevoMedia;
+    // 1) 移除已停止共享的音频卡（2.5s 无帧视为停止）
+    for (const card of grid.querySelectorAll('.share-lobby-audio-card')) {
+      const uid = Number(card.dataset.userId);
+      const t = media ? media.state.audioShareUsers.get(uid) : null;
+      if (!t || now - t > 2500) card.remove();
+    }
+    // 2) 为活跃的远端音频共享者添加状态卡
+    if (media) {
+      for (const [uid, t] of media.state.audioShareUsers) {
+        if (now - t > 2500) continue;
+        if (grid.querySelector(`.share-lobby-audio-card[data-user-id="${uid}"]`)) continue;
+        const user = state.channelUsers.find(u => Number(u.id) === uid);
+        const name = (user && user.username) || '#' + uid;
+        const card = el('div', { class: 'share-lobby-audio-card', 'data-user-id': uid }, [
+          el('div', { class: 'slac-icon' }, [audioShareIconSvg()]),
+          el('div', { class: 'slac-name' }, name),
+          el('div', { class: 'slac-tag' }, t('正在共享音频')),
+          el('div', { class: 'slac-eq' }, [0, 1, 2, 3].map(() => el('div', { class: 'bar' }))),
+        ]);
+        grid.appendChild(card);
+      }
+    }
+    // 3) 自己的状态卡（服务器不回发自己的帧，本地展示）
+    updateShareLobbySelfCard();
+  }
+
+  function updateShareLobbySelfCard() {
+    const grid = $('share-lobby-grid');
+    if (!grid) return;
+    let selfCard = grid.querySelector('.share-lobby-self-card');
+    const sharing = state.screenSharing || state.audioSharing;
+    if (!sharing) {
+      if (selfCard) selfCard.remove();
+      return;
+    }
+    if (!selfCard) {
+      selfCard = el('div', { class: 'share-lobby-self-card' }, [
+        el('div', { class: 'slsc-icon' }, [shareScreenIconSvg()]),
+        el('div', { class: 'slsc-name' }, state.username),
+      ]);
+      grid.appendChild(selfCard);
+    }
+    const tag = selfCard.querySelector('.slsc-tag');
+    if (!tag) selfCard.appendChild(el('div', { class: 'slsc-tag' }, ''));
+    selfCard.querySelector('.slsc-tag').textContent = state.screenSharing ? t('你正在共享屏幕') : t('你正在共享音频');
+  }
+
+  function startShareLobbyTimer() {
+    if (shareLobbyTimer) return;
+    shareLobbyTimer = setInterval(() => {
+      if (!state.shareLobbyActive) return;
+      renderShareLobbyGrid();
+      updateShareLobbySubtitle();
+      updateShareEntryBadge();
+    }, 1000);
+  }
+
+  function stopShareLobbyTimer() {
+    if (shareLobbyTimer) { clearInterval(shareLobbyTimer); shareLobbyTimer = null; }
+  }
+
+  function audioShareIconSvg() {
+    const ns = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(ns, 'svg');
+    svg.setAttribute('width', '26'); svg.setAttribute('height', '26');
+    svg.setAttribute('viewBox', '0 0 24 24'); svg.setAttribute('fill', 'none');
+    svg.setAttribute('stroke', 'currentColor'); svg.setAttribute('stroke-width', '2');
+    svg.setAttribute('stroke-linecap', 'round'); svg.setAttribute('stroke-linejoin', 'round');
+    svg.innerHTML = `<path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/>`;
+    return svg;
+  }
+
+  function shareScreenIconSvg() {
+    const ns = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(ns, 'svg');
+    svg.setAttribute('width', '26'); svg.setAttribute('height', '26');
+    svg.setAttribute('viewBox', '0 0 24 24'); svg.setAttribute('fill', 'none');
+    svg.setAttribute('stroke', 'currentColor'); svg.setAttribute('stroke-width', '2');
+    svg.setAttribute('stroke-linecap', 'round'); svg.setAttribute('stroke-linejoin', 'round');
+    svg.innerHTML = `<rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/><polygon points="10 9 16 12 10 15 10 9"/>`;
+    return svg;
+  }
+
+  // media.js 收到远端音频共享帧时通知（刷新大厅与入口徽章）
+  window.NevoApp.onAudioShareActivity = () => {
+    updateShareEntryBadge();
+    if (state.shareLobbyActive) { renderShareLobbyGrid(); updateShareLobbySubtitle(); }
+  };
 
   // ============================================================
   // Actions
@@ -1060,6 +1311,7 @@
     if (window.NevoMedia) window.NevoMedia.clearShareTargets();
     updateShareButtons();
     if (state.videoLobbyActive) leaveVideoLobby();
+    if (state.shareLobbyActive) leaveShareLobby();
     await sendCommand('leave_channel');
     state.currentChannelId = 0;
     state.currentChannelName = '';
@@ -1280,6 +1532,7 @@
     if (window.NevoMedia) window.NevoMedia.clearShareTargets();
     updateShareButtons();
     if (state.videoLobbyActive) leaveVideoLobby();
+    if (state.shareLobbyActive) leaveShareLobby();
     await sendCommand('disconnect');
     state.connected = false;
     state.inChannel = false;
@@ -1666,6 +1919,26 @@
     // Screen share / Audio share（左下角按钮）
     $('btn-screen-share').addEventListener('click', toggleScreenShare);
     $('btn-audio-share').addEventListener('click', toggleAudioShare);
+
+    // Source picker（Electron 屏幕/音频共享：主进程枚举源 → 浮层选择 → 回传）
+    $('sp-cancel').addEventListener('click', () => {
+      hideSourcePicker();
+      if (window.electronAPI && window.electronAPI.selectDisplaySource) window.electronAPI.selectDisplaySource(null);
+    });
+    $('sp-close').addEventListener('click', () => {
+      hideSourcePicker();
+      if (window.electronAPI && window.electronAPI.selectDisplaySource) window.electronAPI.selectDisplaySource(null);
+    });
+    if (window.electronAPI && window.electronAPI.onDisplayMediaSources) {
+      window.electronAPI.onDisplayMediaSources((sources) => showSourcePicker(sources));
+    }
+
+    // Share lobby controls
+    $('share-lobby-entry').addEventListener('click', enterShareLobby);
+    $('share-lobby-back').addEventListener('click', leaveShareLobby);
+    $('share-lobby-leave').addEventListener('click', leaveShareLobby);
+    $('share-lobby-screen').addEventListener('click', toggleScreenShare);
+    $('share-lobby-audio').addEventListener('click', toggleAudioShare);
 
     // Settings navigation
     $('btn-settings').addEventListener('click', () => showPage('page-settings'));

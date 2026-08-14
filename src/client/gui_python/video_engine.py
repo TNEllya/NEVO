@@ -9,6 +9,11 @@ from voice_crypto import VoiceCrypto, XCHACHA_NONCE_SIZE, POLY1305_TAG_SIZE
 from screen_capture import ScreenCapture, SOURCE_SCREEN, SOURCE_WINDOW
 from video_encoder import VideoEncoder, VideoDecoder, SCREEN_SHARE_FPS
 from proto import video_pb2
+# TCP 视频帧类型（0xFE）：外网/NAT 场景 UDP 回程不可靠，视频走 TCP 控制连接
+try:
+    from nevo_client import TCP_VIDEO_FRAME_TYPE
+except Exception:
+    TCP_VIDEO_FRAME_TYPE = 0xFE
 
 VIDEO_UDP_MAX_PACKET_SIZE = 1400
 VIDEO_NAL_MAX_FRAGMENT = 1200
@@ -118,6 +123,28 @@ class VideoEngine:
 
         self.on_video_frame = None
         self.on_share_state_changed = None
+        # TCP 隧道（外网/NAT 场景 UDP 回程不可靠，与语音同链路可靠）：
+        # 由 NevoClient.connect 注入，发送双发 TCP+UDP，接收注册 0xFE 回调
+        self._client = None
+        # TCP/UDP 双路去重：(sender_id, seq, frag_idx) -> True
+        self._video_seen = {}
+        self._seen_lock = threading.Lock()
+
+    def set_client(self, client):
+        """注入 NevoClient 引用（TCP 隧道发送 + 0xFE 接收回调注册）。"""
+        self._client = client
+        if client is not None:
+            try:
+                client.on_tcp_video_frame = self.on_tcp_video_frame
+            except Exception:
+                pass
+
+    def on_tcp_video_frame(self, payload: bytes):
+        """TCP 隧道视频帧到达（0xFE）：复用 UDP 路径的解析/解密/重组/解码。"""
+        try:
+            self._handle_received_packet(payload)
+        except Exception as e:
+            _vlog(f"[TCP-RECV] error: {e}")
 
     def set_debug_enabled(self, enabled: bool):
         """开启/关闭逐包调试记录（内存环形缓冲）。"""
@@ -458,6 +485,7 @@ class VideoEngine:
         header.width = self._encoder.width
         header.height = self._encoder.height
         header.fps = self._capture.fps
+        header.tcp_tunnel = True
 
         if len(nal_data) <= VIDEO_NAL_MAX_FRAGMENT:
             header.fragment_index = 0
@@ -484,9 +512,16 @@ class VideoEngine:
 
         header_len_prefix = struct.pack("<H", len(header_bytes))
         packet = header_len_prefix + header_bytes + encrypted
+
+        # TCP 隧道优先（外网/NAT 场景 UDP 回程不可靠，与语音同链路可靠）
+        if self._client is not None:
+            try:
+                self._client.send_media_frame_tcp(packet, TCP_VIDEO_FRAME_TYPE)
+            except Exception:
+                pass
+        # UDP 兜底（内网直连场景）
         if len(packet) > VIDEO_UDP_MAX_PACKET_SIZE:
             return
-
         try:
             self._udp_sock.sendto(packet, self._resolve_sendto_addr())
         except Exception:
@@ -564,6 +599,16 @@ class VideoEngine:
 
             if sender_id == self._user_id:
                 return
+
+            # TCP/UDP 双路去重（发送端同时走 TCP 隧道与 UDP，中继会重复投递同一分片）
+            key = (sender_id, header.sequence_number, header.fragment_index)
+            with self._seen_lock:
+                if key in self._video_seen:
+                    return
+                self._video_seen[key] = True
+                if len(self._video_seen) > 8192:
+                    for k in list(self._video_seen)[:4096]:
+                        del self._video_seen[k]
 
             payload = data[2 + header_size :]
             if len(payload) < XCHACHA_NONCE_SIZE + POLY1305_TAG_SIZE:

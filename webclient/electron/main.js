@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, session } = require('electron');
+const { app, BrowserWindow, ipcMain, session, desktopCapturer } = require('electron');
 const { spawn } = require('child_process');
 const path = require('path');
 const http = require('http');
@@ -185,6 +185,9 @@ async function createWindow() {
 
   mainWindow.loadURL(GATEWAY_URL);
 
+  // 屏幕/音频共享：显示源选择 handler（必须在窗口创建后、loadURL 前后皆可）
+  setupDisplayMediaHandler(mainWindow);
+
   // 在线更新：定时检测 + 注册 IPC
   startUpdaterService(mainWindow);
 
@@ -282,6 +285,72 @@ if (!gotTheLock) {
     stopGateway();
   });
 }
+
+// ============================================================
+// 屏幕/音频共享：显示源选择（Electron 官方模式）
+// 不设置 setDisplayMediaRequestHandler 时，getDisplayMedia
+// 在 Electron 33 中会抛 "NotSupportedError: Not supported"。
+// ============================================================
+
+let pendingShareRequest = null; // { request, resolve } — 等待渲染进程选择源
+
+function setupDisplayMediaHandler(win) {
+  win.webContents.session.setDisplayMediaRequestHandler(async (request, callback) => {
+    try {
+      const sources = await desktopCapturer.getSources({
+        types: ['screen', 'window'],
+        thumbnailSize: { width: 320, height: 200 },
+        fetchWindowIcons: true,
+      });
+      const payload = sources.map((s) => ({
+        id: s.id,
+        name: s.name,
+        thumbnail: s.thumbnail.isEmpty() ? '' : s.thumbnail.toDataURL(),
+        isScreen: s.id.startsWith('screen:'),
+      }));
+
+      // 等待渲染进程选择（60s 超时自动取消，避免悬空）
+      const choice = await new Promise((resolve) => {
+        pendingShareRequest = { request, resolve };
+        win.webContents.send('display-media-sources', payload);
+        setTimeout(() => {
+          if (pendingShareRequest) {
+            const r = pendingShareRequest;
+            pendingShareRequest = null;
+            r.resolve(null);
+          }
+        }, 60000);
+      });
+      if (!choice) { callback({}); return; }
+
+      const source = sources.find((s) => s.id === choice.sourceId);
+      if (!source) { callback({}); return; }
+
+      const answer = {};
+      // 视频请求永远只给视频源：本机 Chromium 的 'loopback' 音频捕获在部分
+      // 设备/驱动上必然失败（NotReadableError），若同时请求音频会连累整个
+      // getDisplayMedia 失败。屏幕共享勾选"同时共享系统音频"时由渲染进程
+      // 走网关 WASAPI loopback 回退（soundcard），不依赖 Chromium loopback。
+      if (request.videoRequested) answer.video = source;
+      // 纯音频请求（音频共享按钮）仍尝试 Chromium loopback，失败后由
+      // 渲染进程自动回退到网关 WASAPI 捕获。
+      if (request.audioRequested && !request.videoRequested) answer.audio = 'loopback';
+      callback(answer);
+    } catch (err) {
+      console.error('[NEVO] Display media handler error:', err);
+      callback({});
+    }
+  });
+}
+
+// 渲染进程源选择结果：{ sourceId, withAudio }；sourceId 为空表示取消
+ipcMain.on('display-media-select', (_event, sourceId, withAudio) => {
+  if (pendingShareRequest) {
+    const r = pendingShareRequest;
+    pendingShareRequest = null;
+    r.resolve(sourceId ? { sourceId, withAudio: !!withAudio } : null);
+  }
+});
 
 // ============================================================
 // Online updater service

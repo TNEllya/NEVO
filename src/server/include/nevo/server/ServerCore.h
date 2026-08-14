@@ -281,6 +281,9 @@ public:
     /// Relay a TCP voice frame to AudioRelay (called by ClientSession)
     void relayTcpVoicePacket(const uint8_t* data, uint32_t size, UserId sender_id);
 
+    /// Relay a TCP video frame to VideoRelay (called by ClientSession)
+    void relayTcpVideoPacket(const uint8_t* data, uint32_t size, UserId sender_id);
+
     /// Set max users limit (takes effect immediately)
     void setMaxUsers(int max_users);
 

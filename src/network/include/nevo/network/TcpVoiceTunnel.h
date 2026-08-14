@@ -50,6 +50,9 @@ namespace nevo {
 /// TCP 语音帧类型标识
 inline constexpr uint8_t TCP_VOICE_FRAME_TYPE = 0xFF;
 
+/// TCP 视频帧类型标识（视频/屏幕共享/音频共享走同一 TCP 隧道，0xFE 区分）
+inline constexpr uint8_t TCP_VIDEO_FRAME_TYPE = 0xFE;
+
 /// TCP 帧头大小：4 字节长度 + 1 字节类型 = 5 字节
 inline constexpr size_t TCP_VOICE_FRAME_HEADER_SIZE = 5;
 
