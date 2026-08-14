@@ -5,6 +5,12 @@ import time
 
 import numpy as np
 
+# TCP 视频帧类型（0xFE）：共享音频走视频媒体通道的 TCP 隧道
+try:
+    from nevo_client import TCP_VIDEO_FRAME_TYPE
+except Exception:
+    TCP_VIDEO_FRAME_TYPE = 0xFE
+
 log = logging.getLogger("audio_share")
 if not log.handlers:
     _h = logging.StreamHandler()
@@ -32,6 +38,7 @@ class AudioShareEngine:
         self._server_addr = None
         self._crypto = None
         self._user_id = 0
+        self._channel_id = 0
         self._sequence = 0
         self._opus_encoder = None
         self._loopback_device = None
@@ -40,9 +47,19 @@ class AudioShareEngine:
         self._level = 0.0
         self._wasapi_capture = None
         self._pcm_buffer = np.zeros((0, CHANNELS), dtype=np.float32)
+        # TCP 隧道（外网/NAT 场景 UDP 回程不可靠）：由 main_window 注入
+        self._client = None
 
         self.on_share_state_changed = None
         self.on_audio_level = None
+
+    def set_client(self, client):
+        """注入 NevoClient 引用（共享音频帧 TCP 隧道双发）。"""
+        self._client = client
+
+    def set_channel_id(self, channel_id):
+        """设置当前频道（共享音频帧的 channel_id 必须是真实频道，否则服务器按频道校验丢弃）。"""
+        self._channel_id = int(channel_id or 0)
 
     def set_udp_socket(self, sock):
         self._udp_sock = sock
@@ -55,6 +72,7 @@ class AudioShareEngine:
 
     def set_user_info(self, user_id, channel_id=0):
         self._user_id = user_id
+        self._channel_id = int(channel_id or 0)
 
     def _init_opus(self):
         try:
@@ -295,19 +313,29 @@ class AudioShareEngine:
             if not encoded:
                 return
 
-            from proto import voice_pb2
-            header = voice_pb2.VoicePacketHeader()
+            # 共享音频帧走视频媒体通道（VideoPacketHeader + stream_type=1）：
+            # 服务器 VideoRelay 按频道中继（channel_id 必须是真实频道），
+            # 接收端按 stream_type 分流解码播放。与 V3 网关完全同构，跨客户端互通。
+            from proto import video_pb2
+            header = video_pb2.VideoPacketHeader()
             header.sequence_number = self._sequence
             header.sender_id = self._user_id
-            header.channel_id = AUDIO_SHARE_CHANNEL_ID
+            header.channel_id = self._channel_id
             header.timestamp = int(time.time() * 1000) & 0xFFFFFFFF
-            header.last_frame = False
-            header.tcp_tunnel = False
+            header.frame_type = 0
+            header.fragment_index = 0
+            header.fragment_total = 1
+            header.width = 0
+            header.height = 0
+            header.fps = 0
+            header.tcp_tunnel = True
+            header.stream_type = 1  # 共享音频
             self._sequence += 1
 
             header_bytes = header.SerializeToString()
 
             if self._crypto:
+                # 与视频路径同一加密方式（encrypt + 接收端 decrypt_simple 配对）
                 encrypted = self._crypto.encrypt(encoded, header_bytes)
                 if not encrypted:
                     return
@@ -317,8 +345,18 @@ class AudioShareEngine:
             header_len_prefix = struct.pack('<H', len(header_bytes))
             packet = header_len_prefix + header_bytes + encrypted
 
+            # TCP 隧道优先（外网/NAT 可靠路径，0xFE 帧类型）
+            if self._client is not None:
+                try:
+                    self._client.send_media_frame_tcp(packet, TCP_VIDEO_FRAME_TYPE)
+                except Exception:
+                    pass
+            # UDP 兜底（内网直连场景）
             if len(packet) <= 1400:
-                self._udp_sock.sendto(packet, self._server_addr)
+                try:
+                    self._udp_sock.sendto(packet, self._server_addr)
+                except Exception:
+                    pass
 
         except Exception as e:
             log.error(f"Encode/send error: {e}")

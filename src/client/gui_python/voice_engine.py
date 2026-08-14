@@ -71,6 +71,10 @@ class VoiceEngine:
         self._playback_buffer = {}
         self._playback_lock = threading.Lock()
 
+        # 共享音频（应用音频共享，stream_type=1）：独立 2ch 解码器 + 下混 mono 播放
+        self._share_decoder = None
+        self._share_decoder_lock = threading.Lock()
+
         self._audio_levels = {}
         self._audio_levels_lock = threading.Lock()
         self._audio_level_staleness_ms = 200
@@ -472,6 +476,34 @@ class VoiceEngine:
         except Exception:
             pass
 
+    def handle_audio_share_frame(self, sender_id, opus_data):
+        """播放共享音频帧（stream_type=1，Opus 立体声）。
+
+        共享音频为 2ch Opus（48kHz/128kbps），本引擎输出流为 mono——
+        用独立 2ch 解码器解出 PCM 后下混为 mono，喂入同一播放缓冲
+        （与语音共用输出流，闭麦/音量控制一并生效）。
+        """
+        if self._deafened:
+            return
+        try:
+            with self._share_decoder_lock:
+                if self._share_decoder is None:
+                    import opuslib
+                    self._share_decoder = opuslib.Decoder(fs=SAMPLE_RATE, channels=2)
+                pcm_bytes = self._share_decoder.decode(opus_data, FRAME_SIZE)
+            if not pcm_bytes:
+                return
+            pcm_data = np.frombuffer(pcm_bytes, dtype=np.int16).astype(np.float32) / 32767.0
+            # 立体声下混为单声道（播放链为 mono 混音输出）
+            if pcm_data.size % 2 == 0:
+                pcm_data = pcm_data.reshape(-1, 2).mean(axis=1)
+            with self._playback_lock:
+                if sender_id not in self._playback_buffer:
+                    self._playback_buffer[sender_id] = []
+                self._playback_buffer[sender_id].append(pcm_data)
+        except Exception:
+            pass
+
     def _init_opus(self):
         try:
             import opuslib
@@ -498,6 +530,8 @@ class VoiceEngine:
         self._opus_encoder = None
         with self._decoders_lock:
             self._opus_decoders.clear()
+        with self._share_decoder_lock:
+            self._share_decoder = None
         with self._playback_lock:
             self._playback_buffer.clear()
         with self._audio_levels_lock:

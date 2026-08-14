@@ -123,6 +123,8 @@ class VideoEngine:
 
         self.on_video_frame = None
         self.on_share_state_changed = None
+        # 共享音频帧到达（stream_type=1，Opus 载荷）→ 上层负责解码播放
+        self.on_audio_share_frame = None
         # TCP 隧道（外网/NAT 场景 UDP 回程不可靠，与语音同链路可靠）：
         # 由 NevoClient.connect 注入，发送双发 TCP+UDP，接收注册 0xFE 回调
         self._client = None
@@ -131,11 +133,21 @@ class VideoEngine:
         self._seen_lock = threading.Lock()
 
     def set_client(self, client):
-        """注入 NevoClient 引用（TCP 隧道发送 + 0xFE 接收回调注册）。"""
+        """注入 NevoClient 引用（TCP 隧道发送 + 0xFE 接收回调注册）。
+
+        与 1v1 通话引擎可同时注册：on_tcp_video_frame 支持多回调列表。
+        """
         self._client = client
         if client is not None:
             try:
-                client.on_tcp_video_frame = self.on_tcp_video_frame
+                cbs = client.on_tcp_video_frame
+                if cbs is None:
+                    client.on_tcp_video_frame = [self.on_tcp_video_frame]
+                elif isinstance(cbs, list):
+                    if self.on_tcp_video_frame not in cbs:
+                        cbs.append(self.on_tcp_video_frame)
+                else:
+                    client.on_tcp_video_frame = [cbs, self.on_tcp_video_frame]
             except Exception:
                 pass
 
@@ -405,7 +417,7 @@ class VideoEngine:
         self._capture_thread = None
         nals = self._encoder.flush()
         for nal in nals:
-            self._send_video_nal(nal, frame_type=0)
+            self._send_video_nal(nal, frame_type=0, stream_type=2)
         self._encoder.close()
 
         if self.on_share_state_changed:
@@ -460,7 +472,7 @@ class VideoEngine:
                 for i, nal in enumerate(nals):
                     is_keyframe = (i == 0 and len(nals) > 0)
                     self._pkt_debug(f"[CAPTURE]   nal[{i}]: size={len(nal)}, keyframe={is_keyframe}")
-                    self._send_video_nal(nal, frame_type=0 if is_keyframe else 1)
+                    self._send_video_nal(nal, frame_type=0 if is_keyframe else 1, stream_type=2)
 
             elapsed = time.time() - last_time
             sleep_time = (1.0 / self._capture.fps) - elapsed
@@ -468,7 +480,7 @@ class VideoEngine:
                 time.sleep(sleep_time)
             last_time = time.time()
 
-    def _send_video_nal(self, nal_data, frame_type=1):
+    def _send_video_nal(self, nal_data, frame_type=1, stream_type=0):
         if not self._udp_sock or not self._server_udp_addr:
             _vlog("[SEND] SKIP: no socket or no server addr")
             return
@@ -486,6 +498,8 @@ class VideoEngine:
         header.height = self._encoder.height
         header.fps = self._capture.fps
         header.tcp_tunnel = True
+        # stream_type: 0=摄像头(1v1通话), 2=屏幕共享（接收端据此分流到频道共享浮窗）
+        header.stream_type = stream_type
 
         if len(nal_data) <= VIDEO_NAL_MAX_FRAGMENT:
             header.fragment_index = 0
@@ -600,6 +614,11 @@ class VideoEngine:
             if sender_id == self._user_id:
                 return
 
+            # 1v1 通话帧（call_id != 0）由 VideoCallEngine 处理；本引擎（频道
+            # 视频/屏幕共享/音频共享）只接收频道媒体帧，避免通话画面混入共享视图
+            if header.call_id != 0:
+                return
+
             # TCP/UDP 双路去重（发送端同时走 TCP 隧道与 UDP，中继会重复投递同一分片）
             key = (sender_id, header.sequence_number, header.fragment_index)
             with self._seen_lock:
@@ -626,6 +645,16 @@ class VideoEngine:
                             f"frag={header.fragment_index}/{header.fragment_total}, nal_size={len(plaintext)}, "
                             f"from_addr={addr}, frame_type={header.frame_type}, "
                             f"resolution={header.width}x{header.height}")
+
+            # 共享音频帧（stream_type=1）：载荷为 Opus 音频，交上层解码播放，
+            # 不进入视频解码路径（width=0 的帧本就会被 _process_nal 丢弃）
+            if header.stream_type == 1:
+                if self.on_audio_share_frame:
+                    try:
+                        self.on_audio_share_frame(sender_id, plaintext)
+                    except Exception as e:
+                        _vlog(f"[RECV] on_audio_share_frame error: {e}")
+                return
 
             seq = header.sequence_number
             frag_idx = header.fragment_index

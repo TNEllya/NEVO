@@ -1457,13 +1457,22 @@ class NevoClient:
                             except Exception as e:
                                 logger.debug("on_tcp_voice_frame error: %s", e)
                         continue
-                    # TCP 视频帧（0xFE）：视频/屏幕共享/音频共享
+                    # TCP 视频帧（0xFE）：视频/屏幕共享/音频共享。
+                    # 支持多个接收者（v1 的频道视频引擎与 1v1 通话引擎可同时注册）
                     if msg_type == TCP_VIDEO_FRAME_TYPE:
-                        if self.on_tcp_video_frame:
-                            try:
-                                self.on_tcp_video_frame(payload)
-                            except Exception as e:
-                                logger.debug("on_tcp_video_frame error: %s", e)
+                        cb = self.on_tcp_video_frame
+                        if cb:
+                            if isinstance(cb, (list, tuple)):
+                                for c in cb:
+                                    try:
+                                        c(payload)
+                                    except Exception as e:
+                                        logger.debug("on_tcp_video_frame error: %s", e)
+                            else:
+                                try:
+                                    cb(payload)
+                                except Exception as e:
+                                    logger.debug("on_tcp_video_frame error: %s", e)
                         continue
                     self._handle_message(msg_type, payload)
                 except ConnectionError:

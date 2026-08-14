@@ -204,6 +204,9 @@ class MainWindow(FluentWindow):
         self.video_engine = VideoEngine()
         self.video_engine.on_video_frame = self._on_video_frame
         self.video_engine.on_share_state_changed = self._on_share_state_changed
+        # 共享音频帧（stream_type=1）→ 语音引擎解码播放（视频引擎接收线程直接调用，
+        # voice_engine 内部有锁，线程安全；无需 Qt 信号跨线程）
+        self.video_engine.on_audio_share_frame = self._on_audio_share_frame
 
         # 一对一视频通话引擎
         self.video_call_engine = VideoCallEngine()
@@ -679,6 +682,12 @@ class MainWindow(FluentWindow):
         session_key = self.client.session_key or b""
         user_id = self.client.user_id or 0
 
+        # 注入客户端引用：通话视频帧 TCP 隧道双发 + 0xFE 接收（外网/NAT 可用）
+        try:
+            self.video_call_engine.set_client(self.client)
+        except Exception:
+            pass
+
         ok, err = self.video_call_engine.start_call(
             call_id=call_id,
             server_addr=(host, video_port),
@@ -944,21 +953,28 @@ class MainWindow(FluentWindow):
     def _on_audio_share(self, source_type):
         _log_main(f"[AUDIO_SHARE] source_type={source_type}")
 
-        if not self.voice_engine._udp_sock or not self.voice_engine._server_udp_addr:
+        # 共享音频走视频媒体通道（VideoPacketHeader + stream_type=1，与 V3 互通）：
+        # 使用 video_engine 的 UDP socket 与服务器视频地址，并注入 client 做 TCP 双发
+        if not self.video_engine._udp_sock or not self.video_engine._server_udp_addr:
             InfoBar.warning(
                 self.tr("Audio Share"),
-                self.tr("Not connected to voice server"),
+                self.tr("Not connected to video server"),
                 parent=self,
                 position=InfoBarPosition.TOP,
                 duration=3000,
             )
             return
 
-        self.audio_share_engine.set_udp_socket(self.voice_engine._udp_sock)
-        self.audio_share_engine.set_server_addr(self.voice_engine._server_udp_addr)
-        if hasattr(self.voice_engine, '_crypto') and self.voice_engine._crypto:
-            self.audio_share_engine.set_crypto(self.voice_engine._crypto)
+        self.audio_share_engine.set_udp_socket(self.video_engine._udp_sock)
+        self.audio_share_engine.set_server_addr(self.video_engine._server_udp_addr)
+        self.audio_share_engine.set_client(self.client)
+        if hasattr(self.video_engine, '_crypto') and self.video_engine._crypto:
+            self.audio_share_engine.set_crypto(self.video_engine._crypto)
         self.audio_share_engine.set_user_info(self.client.user_id, 0)
+        try:
+            self.audio_share_engine.set_channel_id(self.client.current_channel_id)
+        except Exception:
+            pass
 
         success, error_msg = self.audio_share_engine.start_share(source_type)
         if not success:
@@ -1012,6 +1028,13 @@ class MainWindow(FluentWindow):
             self._signals.video_frame.emit(sender_id, frame_bgr.copy(), width, height)
         except Exception as e:
             _log_main(f"[VIDEO_FRAME] emit failed: {e}")
+
+    def _on_audio_share_frame(self, sender_id, opus_data):
+        """共享音频帧（stream_type=1）→ 语音引擎解码播放（视频引擎接收线程调用）。"""
+        try:
+            self.voice_engine.handle_audio_share_frame(sender_id, opus_data)
+        except Exception as e:
+            _log_main(f"[AUDIO_SHARE_RECV] error: {e}")
 
     def _handle_video_frame(self, sender_id, frame_bgr, width, height):
         # This runs on UI thread, safe to update UI components
