@@ -1490,6 +1490,7 @@ class GatewayHandler(SimpleHTTPRequestHandler):
             super().do_GET()
 
     def _handle_ws_upgrade(self):
+        global _ACTIVE_WS
         # Validate WebSocket headers
         upgrade = self.headers.get("Upgrade", "").lower()
         ws_key = self.headers.get("Sec-WebSocket-Key", "")
@@ -1508,6 +1509,11 @@ class GatewayHandler(SimpleHTTPRequestHandler):
         # Create client bridge
         ws_lock = threading.Lock()
         bridge = ClientBridge(self.wfile, ws_lock)
+
+        # 活跃连接计数（空闲退出机制）
+        with _ACTIVE_WS_LOCK:
+            _ACTIVE_WS += 1
+        _cancel_idle_exit()
 
         # Send connected event
         ws_send_text(self.wfile, json.dumps({"event": "ws_connected", "data": {
@@ -1546,10 +1552,55 @@ class GatewayHandler(SimpleHTTPRequestHandler):
         finally:
             bridge.shutdown()
             ws_send_close(self.wfile, ws_lock)
+            # 最后一个连接断开后启动空闲退出定时器
+            with _ACTIVE_WS_LOCK:
+                _ACTIVE_WS -= 1
+                if _ACTIVE_WS <= 0:
+                    _ACTIVE_WS = 0
+                    _schedule_idle_exit()
 
 
 class ThreadingHTTPServer(ThreadingMixIn, HTTPServer):
     daemon_threads = True
+
+
+# ---- 空闲自动退出：全部 WS 连接断开后一段时间无新连接则退出进程 ----
+# 覆盖"关闭客户端（浏览器 tab / Electron 窗口）后 gateway 残留"的场景。
+# Electron 窗口关闭会显式 taskkill；这里是浏览器场景的兜底。
+_ACTIVE_WS = 0
+_ACTIVE_WS_LOCK = threading.Lock()
+_IDLE_EXIT_SECONDS = int(os.environ.get("NEVO_IDLE_EXIT_SECONDS", "60"))
+_idle_timer = None
+_idle_timer_lock = threading.Lock()
+
+
+def _cancel_idle_exit():
+    global _idle_timer
+    with _idle_timer_lock:
+        if _idle_timer is not None:
+            _idle_timer.cancel()
+            _idle_timer = None
+
+
+def _schedule_idle_exit():
+    """最后一个 WS 连接断开后启动空闲定时器（新连接到来会取消）。"""
+    global _idle_timer
+    with _idle_timer_lock:
+        if _idle_timer is not None:
+            return
+        _idle_timer = threading.Timer(_IDLE_EXIT_SECONDS, _idle_exit_check)
+        _idle_timer.daemon = True
+        _idle_timer.start()
+
+
+def _idle_exit_check():
+    global _idle_timer
+    with _ACTIVE_WS_LOCK:
+        if _ACTIVE_WS == 0:
+            print(f"[GATEWAY] No active WebSocket clients for {_IDLE_EXIT_SECONDS}s, exiting...")
+            os._exit(0)
+    with _idle_timer_lock:
+        _idle_timer = None
 
 
 def main():
