@@ -1354,6 +1354,37 @@
         await startAudioShareStream(MediaState.screenStream);
       }
 
+      // 本地预览：发起端实时看到自己共享的画面（video 元素播放共享流，
+      // 静音播放避免回声；复用接收端浮窗样式显示在右下角）
+      try {
+        const prev = document.createElement('video');
+        prev.muted = true;
+        prev.autoplay = true;
+        prev.playsInline = true;
+        prev.srcObject = MediaState.screenStream;
+        prev.play().catch(() => {});
+        MediaState._localPreviewVideo = prev;
+        const overlay = document.getElementById('share-overlay');
+        if (overlay) {
+          const tile = document.createElement('div');
+          tile.className = 'share-tile local-share-tile';
+          tile.id = 'local-share-preview';
+          const head = document.createElement('div');
+          head.className = 'share-tile-head';
+          const name = document.createElement('span');
+          name.className = 'share-tile-name';
+          name.textContent = (global.NevoI18n ? global.NevoI18n.t('我') : '我') + ' ' +
+            (global.NevoI18n ? global.NevoI18n.t('正在共享屏幕') : '正在共享屏幕');
+          head.appendChild(name);
+          tile.appendChild(head);
+          tile.appendChild(prev);
+          overlay.appendChild(tile);
+          MediaState._localPreviewTile = tile;
+        }
+      } catch (e) {
+        console.error('[MEDIA] Local preview failed:', e);
+      }
+
       console.log('[MEDIA] Screen share started');
     } catch (e) {
       // 失败时重置标志，避免"再次点击无法启动"
@@ -1366,6 +1397,15 @@
   function stopScreenShare() {
     MediaState.screenActive = false;
     MediaState._screenFrameCount = 0;
+    // 移除本地预览（发起端自看画面）
+    if (MediaState._localPreviewTile) {
+      try { MediaState._localPreviewTile.remove(); } catch (_) {}
+      MediaState._localPreviewTile = null;
+    }
+    if (MediaState._localPreviewVideo) {
+      try { MediaState._localPreviewVideo.srcObject = null; } catch (_) {}
+      MediaState._localPreviewVideo = null;
+    }
     // 若屏幕共享同时携带了应用音频（原生流音频 / gateway 回退捕获），一并停止
     if (MediaState._screenShareAudio || MediaState.audioShareActive) {
       MediaState._screenShareAudio = false;

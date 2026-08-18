@@ -608,6 +608,7 @@ body {
 }
 .share-tile-close:hover { background: var(--color-bg-hover); color: var(--color-text-primary); }
 .share-tile canvas { display: block; width: 100%; }
+.share-tile video { display: block; width: 100%; background: #000; }
 
 /* ---- Column 3: Main Content ---- */
 
