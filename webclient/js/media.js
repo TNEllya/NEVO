@@ -153,6 +153,30 @@
     return bytes.buffer;
   }
 
+  // ---- getUserMedia 约束降级获取 ----
+  // 设备 ID 以 { exact } 约束传入时，若该 ID 已过期（设备拔插、蓝牙断连、
+  // 系统/浏览器更新后 ID 重排），getUserMedia 会抛 OverconstrainedError——
+  // "本机无法访问麦克风、另一平台正常"的典型来源（localStorage 中保存了
+  // 上次选择的设备 ID，换设备/断连后失效）。
+  // 处理：OverconstrainedError/NotFoundError 时逐级降级重试——
+  //   ① 去掉 exact deviceId，保留其余设置约束（回声消除/降噪/采样率/声道）
+  //   ② 完全交给浏览器默认（{audio:true} / {video:true}）
+  // 权限拒绝（NotAllowedError）等错误不降级，直接抛出由 UI 提示用户授权。
+  async function acquireUserMediaWithFallback(primary, fallbackNoDevice, fallbackBare) {
+    let lastErr = null;
+    for (const constraints of [primary, fallbackNoDevice, fallbackBare]) {
+      try {
+        return await navigator.mediaDevices.getUserMedia(constraints);
+      } catch (e) {
+        lastErr = e;
+        if (e.name !== 'OverconstrainedError' && e.name !== 'NotFoundError') {
+          throw e;
+        }
+      }
+    }
+    throw lastErr;
+  }
+
   // ============================================================
   // 语音引擎
   // ============================================================
@@ -160,17 +184,20 @@
   async function startVoice(inputDeviceId) {
     if (MediaState.voiceActive) return;
     try {
-      const constraints = {
-        audio: {
-          deviceId: inputDeviceId ? { exact: inputDeviceId } : undefined,
-          echoCancellation: true,
-          autoGainControl: true,
-          noiseSuppression: true,
-          sampleRate: CODEC_CONFIG.audio.sampleRate,
-          channelCount: 1,
-        },
+      const baseAudio = {
+        echoCancellation: true,
+        autoGainControl: true,
+        noiseSuppression: true,
+        sampleRate: CODEC_CONFIG.audio.sampleRate,
+        channelCount: 1,
       };
-      MediaState.voiceStream = await navigator.mediaDevices.getUserMedia(constraints);
+      MediaState.voiceStream = await acquireUserMediaWithFallback(
+        { audio: { ...baseAudio, deviceId: inputDeviceId ? { exact: inputDeviceId } : undefined } },
+        // 设备 ID 过期（OverconstrainedError）：回退默认输入设备
+        { audio: baseAudio },
+        // 设备不支持强制采样率/声道：完全交给浏览器默认
+        { audio: true },
+      );
       MediaState.audioContext = new (window.AudioContext || window.webkitAudioContext)({
         sampleRate: CODEC_CONFIG.audio.sampleRate,
       });
@@ -634,16 +661,17 @@
         MediaState.videoStream = reuseStream;
         MediaState._videoStreamOwned = false;
       } else {
-        const constraints = {
-          video: {
-            deviceId: deviceId ? { exact: deviceId } : undefined,
-            width: { ideal: width || 640 },
-            height: { ideal: height || 480 },
-            frameRate: { ideal: fps || 30 },
-          },
-          audio: false,
+        const videoBase = {
+          width: { ideal: width || 640 },
+          height: { ideal: height || 480 },
+          frameRate: { ideal: fps || 30 },
         };
-        MediaState.videoStream = await navigator.mediaDevices.getUserMedia(constraints);
+        MediaState.videoStream = await acquireUserMediaWithFallback(
+          { video: { ...videoBase, deviceId: deviceId ? { exact: deviceId } : undefined }, audio: false },
+          // 摄像头 ID 过期（OverconstrainedError）：回退默认摄像头
+          { video: videoBase, audio: false },
+          { video: true, audio: false },
+        );
         MediaState._videoStreamOwned = true;
       }
       // 用实际轨道尺寸配置编码器：ideal 约束下浏览器可能给出不同分辨率，
@@ -1093,7 +1121,17 @@
       try {
         target.decoder = new VideoDecoder({
           output: (frame) => renderShareFrame(frame, target),
-          error: (e) => console.error('[MEDIA] Share VideoDecoder error:', e),
+          error: (e) => {
+            console.error('[MEDIA] Share VideoDecoder error:', e);
+            // 诊断：把解码错误显示在浮窗标题，便于定位"黑屏"原因
+            try {
+              const nameEl = target.tile.querySelector('.share-tile-name');
+              if (nameEl) {
+                nameEl.textContent = shareUserDisplayName(senderId) +
+                  ' (解码错误: ' + (e && e.message ? e.message : String(e)) + ')';
+              }
+            } catch (_) {}
+          },
         });
         target.decoder.configure({
           codec,
