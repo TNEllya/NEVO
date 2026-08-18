@@ -289,11 +289,13 @@ class ClientBridge:
     def _on_file_list(self, files):
         self._send_event("file_list", {"files": files})
 
-    def _on_screen_share_state(self, user_id, is_sharing, source_type, source_title, channel_id, width):
+    def _on_screen_share_state(self, user_id, is_sharing, source_type, source_title, width, height):
+        # 注意：NevoClient 回调签名为 (user_id, sharing, source_type,
+        # source_name, width, height)——第 5/6 参是 width/height
         self._send_event("screen_share_state", {
             "user_id": user_id, "is_sharing": is_sharing,
             "source_type": source_type, "source_title": source_title,
-            "channel_id": channel_id, "width": width
+            "width": width, "height": height
         })
 
     @staticmethod

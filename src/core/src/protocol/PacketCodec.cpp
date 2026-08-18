@@ -538,6 +538,42 @@ bool decodeFileListRequest(CustomWireReader& r, control::ControlMessage& msg) {
     return true;
 }
 
+// ScreenShare 信令（case 60/61）与状态广播（case 62）：
+// 线格式与 Python nevo_wire.py serialize_screen_share_* 严格一致
+bool decodeScreenShareStart(CustomWireReader& r, control::ControlMessage& msg) {
+    auto* req = msg.mutable_screen_share_start();
+    uint64_t id = 0;
+    uint32_t u = 0;
+    std::string s;
+    bool b = false;
+    if (!r.readU64(id)) return false;
+    req->set_channel_id(static_cast<uint32_t>(id));
+    if (!r.readU32(u)) return false;
+    req->set_source_type(u);
+    if (!r.readString(s)) return false;
+    req->set_source_name(s);
+    if (!r.readU32(u)) return false;
+    req->set_width(u);
+    if (!r.readU32(u)) return false;
+    req->set_height(u);
+    if (!r.readU32(u)) return false;
+    req->set_fps(u);
+    if (!r.readBool(b)) return false;
+    req->set_share_audio(b);
+    if (!r.readU32(u)) return false;
+    req->set_audio_source(u);
+    if (!r.readU32(u)) return false;
+    req->set_audio_app_pid(u);
+    return true;
+}
+
+bool decodeScreenShareStop(CustomWireReader& r, control::ControlMessage& msg) {
+    uint64_t id = 0;
+    if (!r.readU64(id)) return false;
+    msg.mutable_screen_share_stop()->set_channel_id(static_cast<uint32_t>(id));
+    return true;
+}
+
 bool decodeFileUploadRequest(CustomWireReader& r, control::ControlMessage& msg) {
     auto* req = msg.mutable_file_upload_request();
     uint64_t id = 0;
@@ -623,6 +659,8 @@ static const std::unordered_map<uint32_t, DecodeFunc> CASE_DECODERS = {
     {44, decodeFileUploadChunkRequest},
     {46, decodeFileDownloadRequest},
     {49, decodeFileDeleteRequest},
+    {60, decodeScreenShareStart},
+    {61, decodeScreenShareStop},
     {19, decodeKeyRotationResponse},
 };
 
@@ -1007,6 +1045,20 @@ std::vector<uint8_t> encodeFileListResponse(const control::ControlMessage& msg) 
     return w.take();
 }
 
+// 屏幕共享状态广播（case 62）：线格式与 Python deserialize_screen_share_state 一致
+std::vector<uint8_t> encodeScreenShareState(const control::ControlMessage& msg) {
+    CustomWireWriter w;
+    const auto& st = msg.screen_share_state();
+    w.writeU64(st.user_id());
+    w.writeBool(st.sharing());
+    w.writeU32(st.source_type());
+    w.writeString(st.source_name());
+    w.writeU32(st.width());
+    w.writeU32(st.height());
+    w.writeBool(st.has_audio());
+    return w.take();
+}
+
 std::vector<uint8_t> encodeFileUploadResponse(const control::ControlMessage& msg) {
     CustomWireWriter w;
     const auto& resp = msg.file_upload_response();
@@ -1085,6 +1137,7 @@ static const std::unordered_map<int, EncodeFunc> CASE_ENCODERS = {
     {control::ControlMessage::kFileUploadChunkAck,      encodeFileUploadChunkAck},
     {control::ControlMessage::kFileDownloadResponse,    encodeFileDownloadResponse},
     {control::ControlMessage::kFileDeleteResponse,      encodeFileDeleteResponse},
+    {control::ControlMessage::kScreenShareState,        encodeScreenShareState},
 };
 
 std::vector<uint8_t> encodeCustomWirePayload(const control::ControlMessage& msg) {
