@@ -1576,7 +1576,10 @@ class ThreadingHTTPServer(ThreadingMixIn, HTTPServer):
 # Electron 窗口关闭会显式 taskkill；这里是浏览器场景的兜底。
 _ACTIVE_WS = 0
 _ACTIVE_WS_LOCK = threading.Lock()
-_IDLE_EXIT_SECONDS = int(os.environ.get("NEVO_IDLE_EXIT_SECONDS", "60"))
+# 空闲退出宽限期：全部 WS 连接断开后 5 分钟无新连接才退出。
+# 覆盖"关闭客户端后 gateway 残留"的同时，容忍测试/使用间隙
+# （关页面后几分钟内重新打开无需手动重启 gateway）。
+_IDLE_EXIT_SECONDS = int(os.environ.get("NEVO_IDLE_EXIT_SECONDS", "300"))
 _idle_timer = None
 _idle_timer_lock = threading.Lock()
 
