@@ -763,8 +763,9 @@
                   framerate: vf,
                 });
               }
-              // 关键帧间隔控制
-              const keyFrame = (MediaState._videoFrameCount || 0) % 30 === 0;
+              // 关键帧间隔控制（15 帧：更快出画面/恢复，接收端中途加入
+              // 或丢帧后不用等太久）
+              const keyFrame = (MediaState._videoFrameCount || 0) % 15 === 0;
               MediaState.videoEncoder.encode(frame, { keyFrame });
               MediaState._videoFrameCount = (MediaState._videoFrameCount || 0) + 1;
             } catch (e) {
@@ -1038,13 +1039,15 @@
 
   function startShareStaleCheck() {
     if (MediaState._shareStaleTimer) return;
-    // 长时间无帧（发送方暂停/网络中断）隐藏浮窗，避免黑屏残留
+    // 长时间无帧（发送方暂停/网络中断）隐藏浮窗，避免黑屏残留。
+    // 10s 宽限：容忍稀疏帧流（发送端关键帧/帧率较低时也不闪烁消失；
+    // 新帧到达后 renderShareFrame 会自动恢复显示）
     MediaState._shareStaleTimer = setInterval(() => {
       const now = Date.now();
       for (const [uid, target] of MediaState.shareTargets) {
-        if (target.tile && target.tile.style.display !== 'none' && now - (target.lastFrameTime || 0) > 2500) {
+        if (target.tile && target.tile.style.display !== 'none' && now - (target.lastFrameTime || 0) > 10000) {
           target.tile.style.display = 'none';
-          console.warn('[MEDIA][SHARE] tile hidden (no frame >2.5s) sender=' + uid +
+          console.warn('[MEDIA][SHARE] tile hidden (no frame >10s) sender=' + uid +
             ' lastFrameMsAgo=' + (now - (target.lastFrameTime || 0)));
         }
       }
@@ -1116,6 +1119,18 @@
     }
     const target = ensureShareTarget(senderId);
     if (!target) return;
+    // 帧到达即视为活跃：等待关键帧/解码失败期间浮窗不因 stale 隐藏
+    //（此前 lastFrameTime 只在 decode 后更新，首帧 delta 或解码异常时
+    // 浮窗 2.5s 被隐藏 → "黑屏几秒消失"）
+    target.lastFrameTime = Date.now();
+    // 发送端分辨率变化（如窗口 resize）：关闭解码器等下一个关键帧重建，
+    // 否则用旧尺寸解码器解不同尺寸的帧必然失败（黑屏）
+    if (target.decoder && (target._cw !== data.width || target._ch !== data.height)) {
+      try { target.decoder.close(); } catch (_) {}
+      target.decoder = null;
+      console.warn('[MEDIA][SHARE] size changed ' + (target._cw || 0) + 'x' + (target._ch || 0) +
+        ' -> ' + (data.width || 0) + 'x' + (data.height || 0) + ', waiting keyframe sender=' + senderId);
+    }
     // 解码器错误后（closed）丢弃并等待下一个关键帧重建：
     // 解码失败会使解码器进入 closed 状态，之后所有帧（含关键帧）都无法恢复
     if (target.decoder && target.decoder.state === 'closed') {
@@ -1130,6 +1145,8 @@
     }
     // 惰性创建解码器：按发送方分辨率/帧率推断 codec（与发送端同一规则）
     if (!target.decoder) {
+      target._cw = data.width || 640;
+      target._ch = data.height || 480;
       const codec = pickVideoCodec(data.width || 640, data.height || 480, data.fps || 15);
       try {
         target.decoder = new VideoDecoder({
@@ -1393,7 +1410,8 @@
                   }
                   toEncode = frame;
                 }
-                const keyFrame = (MediaState._screenFrameCount || 0) % 30 === 0;
+                // 关键帧间隔 15 帧：更快出画面/恢复（@15fps=1s，@30fps=0.5s）
+                const keyFrame = (MediaState._screenFrameCount || 0) % 15 === 0;
                 MediaState.screenEncoder.encode(toEncode, { keyFrame });
                 MediaState._screenFrameCount = (MediaState._screenFrameCount || 0) + 1;
               } catch (e) {
