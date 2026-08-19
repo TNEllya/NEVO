@@ -931,11 +931,9 @@
     // 与语音一致：空载荷直接跳过，避免解码器进入错误/关闭状态
     if (!buf.byteLength) return;
 
-    // 屏幕共享帧（stream=screen）→ 频道共享浮窗；
-    // 处于 1v1 通话/视频大厅时仍走既有渲染路径（保持通话中共享行为不变）
-    if (data.stream === 'screen' &&
-        MediaState.lobbyTargets.size === 0 &&
-        !(MediaState.videoDecoder && MediaState.videoDecoder.state === 'configured')) {
+    // 屏幕共享帧（stream=screen）→ 频道共享浮窗（无条件，独立于 1v1 通话
+    // /视频大厅：大厅分流会按 sender 找成员导致共享帧被丢弃 → 画面不显示）
+    if (data.stream === 'screen') {
       handleShareScreenFrame(data, buf);
       return;
     }
@@ -1043,9 +1041,11 @@
     // 长时间无帧（发送方暂停/网络中断）隐藏浮窗，避免黑屏残留
     MediaState._shareStaleTimer = setInterval(() => {
       const now = Date.now();
-      for (const [, target] of MediaState.shareTargets) {
+      for (const [uid, target] of MediaState.shareTargets) {
         if (target.tile && target.tile.style.display !== 'none' && now - (target.lastFrameTime || 0) > 2500) {
           target.tile.style.display = 'none';
+          console.warn('[MEDIA][SHARE] tile hidden (no frame >2.5s) sender=' + uid +
+            ' lastFrameMsAgo=' + (now - (target.lastFrameTime || 0)));
         }
       }
     }, 1000);
@@ -1096,12 +1096,24 @@
       target.h = frame.codedHeight;
     }
     target.ctx.drawImage(frame, 0, 0);
+    if (target._renderedOnce !== true) {
+      target._renderedOnce = true;
+      console.log('[MEDIA][SHARE] first share frame rendered sender=' + target.senderId +
+        ' ' + frame.codedWidth + 'x' + frame.codedHeight);
+    }
     frame.close();
   }
 
   function handleShareScreenFrame(data, buf) {
     const senderId = Number(data.sender_id) || 0;
     if (!senderId) return;
+    // 稀疏诊断：关键帧必记，其他每 25 帧记一条（导出日志可见完整收发链路）
+    MediaState._shareDiag = (MediaState._shareDiag || 0) + 1;
+    if (data.keyframe || MediaState._shareDiag % 25 === 1) {
+      console.log('[MEDIA][SHARE] rx sender=' + senderId + ' key=' + data.keyframe +
+        ' bytes=' + buf.byteLength + ' ' + (data.width || 0) + 'x' + (data.height || 0) +
+        '@' + (data.fps || 0));
+    }
     const target = ensureShareTarget(senderId);
     if (!target) return;
     // 解码器错误后（closed）丢弃并等待下一个关键帧重建：
@@ -1109,6 +1121,7 @@
     if (target.decoder && target.decoder.state === 'closed') {
       try { target.decoder.close(); } catch (_) {}
       target.decoder = null;
+      console.warn('[MEDIA][SHARE] decoder was closed, waiting keyframe sender=' + senderId);
     }
     // 首次解码必须从关键帧开始：首帧为 delta 时没有参考帧，解码必然失败
     // 并损坏解码器（中途加入共享 / 首个关键帧丢失的场景）
