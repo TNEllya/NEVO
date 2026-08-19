@@ -1414,6 +1414,14 @@
                 const keyFrame = (MediaState._screenFrameCount || 0) % 15 === 0;
                 MediaState.screenEncoder.encode(toEncode, { keyFrame });
                 MediaState._screenFrameCount = (MediaState._screenFrameCount || 0) + 1;
+                // 发送端稀疏诊断：发送帧计数 / 编码尺寸 / 编码器状态
+                MediaState._screenSendDiag = (MediaState._screenSendDiag || 0) + 1;
+                if (keyFrame || MediaState._screenSendDiag % 25 === 1) {
+                  console.log('[MEDIA][SHARE] tx sender=self tx=' + MediaState._screenSendDiag +
+                    ' enc=' + encW + 'x' + encH + '@' + encFps +
+                    ' bit=' + encBitrate + ' encState=' + MediaState.screenEncoder.state +
+                    ' srcFps=' + sourceFps + ' step=' + frameStep);
+                }
               } catch (e) {
                 // 忽略编码错误
               } finally {
