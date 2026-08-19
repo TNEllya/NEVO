@@ -1264,25 +1264,57 @@
   // 屏幕共享
   // ============================================================
 
+  // 读取屏幕共享可调设置（分辨率/帧率/码率/声音），供 startScreenShare 使用
+  function getShareSettings() {
+    const app = global.NevoApp;
+    const g = (k, fb) => (app && app.getSetting ? app.getSetting(k, fb) : fb);
+    const res = String(g('screen_share_resolution', 'native'));
+    let w = 0, h = 0;
+    if (res && res !== 'native') {
+      const parts = res.split('x').map(Number);
+      w = parts[0] || 0; h = parts[1] || 0;
+    }
+    return {
+      resolution: res,
+      width: w,          // 0 = 跟随源（不缩放）
+      height: h,
+      fps: parseInt(g('screen_share_fps', 15), 10) || 15,
+      bitrate: parseInt(g('screen_share_bitrate', 2000000), 10) || 2000000,
+      audio: g('screen_share_audio', true) !== false,
+    };
+  }
+
   async function startScreenShare() {
     if (MediaState.screenActive) return;
+    const shareCfg = getShareSettings();
     try {
+      // 可调设置：分辨率（ideal 约束）+ 帧率 + 声音开关
+      const videoConstraints = { frameRate: { ideal: shareCfg.fps } };
+      if (shareCfg.width && shareCfg.height) {
+        videoConstraints.width = { ideal: shareCfg.width };
+        videoConstraints.height = { ideal: shareCfg.height };
+      }
       MediaState.screenStream = await navigator.mediaDevices.getDisplayMedia({
-        video: { width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 15 } },
-        audio: true, // 允许用户在源选择器中勾选"共享音频"（应用音频随画面一起共享）
+        video: videoConstraints,
+        audio: shareCfg.audio, // 声音设置为关时不再请求共享音频
       });
 
       // 先置 active 再启动帧读取循环：readLoop 首次 while 检查依赖该标志，
       // 若在循环启动后才置位，循环立即退出导致一帧都不发送
       MediaState.screenActive = true;
 
-      // 用实际轨道尺寸配置编码器：getDisplayMedia 实际分辨率可能与
-      // ideal 请求不同（窗口/显示器），configure 与输入帧不符会编码报错
+      // 编码尺寸：固定分辨率按设置；跟随源用实际轨道尺寸
       const sTrack = MediaState.screenStream.getVideoTracks()[0];
       const sSettings = sTrack ? sTrack.getSettings() : {};
-      let sw = sSettings.width || 1920;
-      let sh = sSettings.height || 1080;
-      let sf = Math.round(sSettings.frameRate) || 15;
+      let encW = shareCfg.width || (sSettings.width || 1920);
+      let encH = shareCfg.height || (sSettings.height || 1080);
+      const encFps = shareCfg.fps;
+      const encBitrate = shareCfg.bitrate;
+      let sourceFps = Math.round(sSettings.frameRate) || 30;
+      const frameStep = Math.max(1, Math.round(sourceFps / encFps));
+      // 固定分辨率时用离屏 canvas 缩放各帧
+      let shareCanvas = null;
+      let shareCtx = null;
 
       if (typeof VideoEncoder !== 'undefined') {
         MediaState.screenEncoder = new VideoEncoder({
@@ -1290,9 +1322,9 @@
             const buf = new ArrayBuffer(chunk.byteLength);
             chunk.copyTo(buf);
             sendMediaFrame('video', buf, {
-              width: sw,
-              height: sh,
-              fps: sf,
+              width: encW,
+              height: encH,
+              fps: encFps,
               keyframe: chunk.type === 'key',
               stream: 'screen',
             });
@@ -1300,41 +1332,62 @@
           error: (e) => console.error('[MEDIA] Screen encoder error:', e),
         });
         MediaState.screenEncoder.configure({
-          codec: pickVideoCodec(sw, sh, sf),
-          width: sw,
-          height: sh,
-          bitrate: 2000000,
-          framerate: sf,
+          codec: pickVideoCodec(encW, encH, encFps),
+          width: encW,
+          height: encH,
+          bitrate: encBitrate,
+          framerate: encFps,
         });
 
         const videoTrack = MediaState.screenStream.getVideoTracks()[0];
         if (typeof MediaStreamTrackProcessor !== 'undefined') {
           const processor = new MediaStreamTrackProcessor({ track: videoTrack });
           const reader = processor.readable.getReader();
+          let readCount = 0;
           const readLoop = async () => {
             while (MediaState.screenActive) {
               const { done, value: frame } = await reader.read();
               if (done) break;
-              if (MediaState.screenEncoder && MediaState.screenEncoder.state === 'configured') {
-                try {
-                  // 窗口尺寸变化时重建编码器配置（WebCodecs 要求
-                  // configure 尺寸与输入帧一致，否则编码报错零帧输出）
-                  if (frame.codedWidth && (frame.codedWidth !== sw || frame.codedHeight !== sh)) {
-                    sw = frame.codedWidth; sh = frame.codedHeight;
+              readCount++;
+              let toEncode = null;
+              try {
+                // 帧率节流：按 源帧率/目标帧率 间隔编码（跟随后达标到编码器 framerate）
+                if (readCount % frameStep !== 0) { frame.close(); continue; }
+                if (!MediaState.screenEncoder || MediaState.screenEncoder.state !== 'configured') {
+                  frame.close(); continue;
+                }
+                // 分辨率缩放：固定分辨率时把源帧缩放到编码尺寸（canvas 方式）
+                if (shareCfg.width && shareCfg.height && frame.codedWidth) {
+                  if (!shareCanvas) {
+                    shareCanvas = document.createElement('canvas');
+                    shareCanvas.width = encW; shareCanvas.height = encH;
+                    shareCtx = shareCanvas.getContext('2d', { alpha: false });
+                  }
+                  shareCtx.drawImage(frame, 0, 0, encW, encH);
+                  toEncode = new VideoFrame(shareCanvas, { timestamp: frame.timestamp });
+                  frame.close();
+                } else {
+                  // 跟随源模式：窗口尺寸变化时重建编码器配置
+                  if (frame.codedWidth && (frame.codedWidth !== encW || frame.codedHeight !== encH)) {
+                    encW = frame.codedWidth; encH = frame.codedHeight;
                     MediaState.screenEncoder.configure({
-                      codec: pickVideoCodec(sw, sh, sf),
-                      width: sw,
-                      height: sh,
-                      bitrate: 2000000,
-                      framerate: sf,
+                      codec: pickVideoCodec(encW, encH, encFps),
+                      width: encW,
+                      height: encH,
+                      bitrate: encBitrate,
+                      framerate: encFps,
                     });
                   }
-                  const keyFrame = (MediaState._screenFrameCount || 0) % 30 === 0;
-                  MediaState.screenEncoder.encode(frame, { keyFrame });
-                  MediaState._screenFrameCount = (MediaState._screenFrameCount || 0) + 1;
-                } catch (e) {}
+                  toEncode = frame;
+                }
+                const keyFrame = (MediaState._screenFrameCount || 0) % 30 === 0;
+                MediaState.screenEncoder.encode(toEncode, { keyFrame });
+                MediaState._screenFrameCount = (MediaState._screenFrameCount || 0) + 1;
+              } catch (e) {
+                // 忽略编码错误
+              } finally {
+                if (toEncode && toEncode !== frame) { try { toEncode.close(); } catch (_) {} }
               }
-              frame.close();
             }
           };
           readLoop();
@@ -1348,14 +1401,15 @@
           stopScreenShare();
         });
       }
-      // 用户在源选择器中勾选了"共享音频"：编码并发送应用音频（与画面同流中继）
-      if (MediaState.screenStream.getAudioTracks().length > 0) {
+      // 声音设置开启且源选择器返回了音频轨道：编码并发送应用音频
+      if (shareCfg.audio && MediaState.screenStream.getAudioTracks().length > 0) {
         MediaState._screenShareAudio = true;
         await startAudioShareStream(MediaState.screenStream);
       }
 
       // 本地预览：发起端实时看到自己共享的画面（video 元素播放共享流，
-      // 静音播放避免回声；复用接收端浮窗样式显示在右下角）
+      // 静音播放避免回声；复用接收端浮窗样式显示在右下角）。
+      // 支持：最小化（缩小为小窗）/ 关闭（隐藏预览但共享继续，可用恢复条展开）
       try {
         const prev = document.createElement('video');
         prev.muted = true;
@@ -1376,10 +1430,49 @@
           name.textContent = (global.NevoI18n ? global.NevoI18n.t('我') : '我') + ' ' +
             (global.NevoI18n ? global.NevoI18n.t('正在共享屏幕') : '正在共享屏幕');
           head.appendChild(name);
+          // 预览控制：最小化 / 关闭
+          const controls = document.createElement('span');
+          controls.className = 'share-tile-controls';
+          const btnMin = document.createElement('span');
+          btnMin.className = 'share-tile-ctl';
+          btnMin.textContent = '–';
+          btnMin.title = (global.NevoI18n ? global.NevoI18n.t('最小化') : '最小化');
+          const btnClose = document.createElement('span');
+          btnClose.className = 'share-tile-ctl danger';
+          btnClose.textContent = '×';
+          btnClose.title = (global.NevoI18n ? global.NevoI18n.t('关闭预览') : '关闭预览');
+          controls.appendChild(btnMin);
+          controls.appendChild(btnClose);
+          head.appendChild(controls);
           tile.appendChild(head);
           tile.appendChild(prev);
           overlay.appendChild(tile);
           MediaState._localPreviewTile = tile;
+
+          // 最小化：缩小为小窗（视频隐藏），点击标题区域展开
+          btnMin.addEventListener('click', () => {
+            tile.classList.add('minimized');
+          });
+          head.addEventListener('click', () => {
+            if (tile.classList.contains('minimized')) tile.classList.remove('minimized');
+          });
+          // 关闭：隐藏预览（共享继续），右下角显示"恢复预览"小按钮
+          btnClose.addEventListener('click', () => {
+            tile.style.display = 'none';
+            if (!MediaState._localPreviewRestore) {
+              const r = document.createElement('div');
+              r.className = 'local-preview-restore';
+              r.id = 'local-preview-restore';
+              r.textContent = (global.NevoI18n ? global.NevoI18n.t('恢复预览') : '恢复预览');
+              r.addEventListener('click', () => {
+                tile.style.display = '';
+                r.remove();
+                MediaState._localPreviewRestore = null;
+              });
+              overlay.appendChild(r);
+              MediaState._localPreviewRestore = r;
+            }
+          });
         }
       } catch (e) {
         console.error('[MEDIA] Local preview failed:', e);
@@ -1398,6 +1491,10 @@
     MediaState.screenActive = false;
     MediaState._screenFrameCount = 0;
     // 移除本地预览（发起端自看画面）
+    if (MediaState._localPreviewRestore) {
+      try { MediaState._localPreviewRestore.remove(); } catch (_) {}
+      MediaState._localPreviewRestore = null;
+    }
     if (MediaState._localPreviewTile) {
       try { MediaState._localPreviewTile.remove(); } catch (_) {}
       MediaState._localPreviewTile = null;

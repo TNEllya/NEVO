@@ -1722,6 +1722,13 @@
     if (pttKeyInput) pttKeyInput.value = getSetting('ptt_key_label', '') || '';
     const vadSlider = $('setting-vad-sensitivity');
     if (vadSlider && getSetting('vad_sensitivity', null) !== null) vadSlider.value = String(getSetting('vad_sensitivity', '30'));
+    // 屏幕共享设置回填
+    const sRes = $('setting-share-resolution');
+    if (sRes && getSetting('screen_share_resolution', null) !== null) sRes.value = getSetting('screen_share_resolution', 'native');
+    const sFps = $('setting-share-fps');
+    if (sFps && getSetting('screen_share_fps', null) !== null) sFps.value = String(getSetting('screen_share_fps', '15'));
+    const sBit = $('setting-share-bitrate');
+    if (sBit && getSetting('screen_share_bitrate', null) !== null) sBit.value = String(getSetting('screen_share_bitrate', '2000000'));
     // Restore toggles
     document.querySelectorAll('.toggle[data-setting]').forEach(toggle => {
       const name = toggle.dataset.setting;
@@ -2339,6 +2346,10 @@
     });
     $('setting-fps').addEventListener('change', () => saveSetting('fps', $('setting-fps').value));
     $('setting-resolution').addEventListener('change', () => saveSetting('resolution', $('setting-resolution').value));
+    // 屏幕共享设置
+    $('setting-share-resolution').addEventListener('change', () => saveSetting('screen_share_resolution', $('setting-share-resolution').value));
+    $('setting-share-fps').addEventListener('change', () => saveSetting('screen_share_fps', $('setting-share-fps').value));
+    $('setting-share-bitrate').addEventListener('change', () => saveSetting('screen_share_bitrate', $('setting-share-bitrate').value));
     $('setting-output-volume').addEventListener('input', () => {
       saveSetting('output_volume', $('setting-output-volume').value);
       // 实时应用输出音量到远端语音

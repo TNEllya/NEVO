@@ -537,6 +537,55 @@
         </div>
       </div>
 
+      <!-- Screen Share settings -->
+      <div class="settings-section">
+        <div class="settings-section-title" data-i18n="屏幕共享">屏幕共享</div>
+        <div class="settings-row">
+          <div>
+            <div class="sr-label" data-i18n="分辨率">分辨率</div>
+            <div class="sr-desc" data-i18n="共享画面编码分辨率（跟随源=不缩放）">共享画面编码分辨率（跟随源=不缩放）</div>
+          </div>
+          <select class="nevo-input" style="width:220px;" id="setting-share-resolution">
+            <option value="native" data-i18n="跟随源">跟随源</option>
+            <option value="1280x720">1280 x 720 (16:9)</option>
+            <option value="1920x1080">1920 x 1080 (16:9)</option>
+            <option value="2560x1440">2560 x 1440 (16:9)</option>
+          </select>
+        </div>
+        <div class="settings-row">
+          <div>
+            <div class="sr-label" data-i18n="帧率">帧率</div>
+            <div class="sr-desc" data-i18n="共享画面帧率">共享画面帧率</div>
+          </div>
+          <select class="nevo-input" style="width:220px;" id="setting-share-fps">
+            <option value="10">10 fps</option>
+            <option value="15" selected>15 fps</option>
+            <option value="20">20 fps</option>
+            <option value="30">30 fps</option>
+          </select>
+        </div>
+        <div class="settings-row">
+          <div>
+            <div class="sr-label" data-i18n="码率">码率</div>
+            <div class="sr-desc" data-i18n="共享画面编码码率">共享画面编码码率</div>
+          </div>
+          <select class="nevo-input" style="width:220px;" id="setting-share-bitrate">
+            <option value="500000">0.5 Mbps</option>
+            <option value="1000000">1 Mbps</option>
+            <option value="2000000" selected>2 Mbps</option>
+            <option value="4000000">4 Mbps</option>
+            <option value="8000000">8 Mbps</option>
+          </select>
+        </div>
+        <div class="settings-row">
+          <div>
+            <div class="sr-label" data-i18n="共享声音">共享声音</div>
+            <div class="sr-desc" data-i18n="共享屏幕时同步共享应用音频">共享屏幕时同步共享应用音频</div>
+          </div>
+          <div class="toggle" data-setting="screen_share_audio" id="setting-share-audio"></div>
+        </div>
+      </div>
+
       <!-- Appearance: Theme + Language -->
       <div class="settings-section">
         <div class="settings-section-title" data-i18n="主题">主题</div>

@@ -610,6 +610,32 @@ body {
 .share-tile canvas { display: block; width: 100%; }
 .share-tile video { display: block; width: 100%; background: #000; }
 
+/* 本地预览控制：最小化 / 关闭 / 恢复 */
+.share-tile-controls { display: flex; gap: 2px; flex-shrink: 0; }
+.share-tile-ctl {
+  cursor: pointer; padding: 0 5px; border-radius: var(--radius-sm);
+  color: var(--color-text-muted); font-size: 12px; line-height: 16px;
+}
+.share-tile-ctl:hover { background: var(--color-bg-hover); color: var(--color-text-primary); }
+.share-tile-ctl.danger:hover { color: var(--state-error); }
+/* 最小化小窗：仅标题栏，点击展开 */
+.local-share-tile.minimized { width: 170px; }
+.local-share-tile.minimized .share-tile-head { cursor: pointer; }
+.local-share-tile.minimized video { display: none; }
+/* 关闭预览后的恢复条 */
+.local-preview-restore {
+  align-self: flex-start;
+  padding: 3px 10px;
+  border-radius: var(--radius-full);
+  background: var(--color-bg-tertiary);
+  border: 1px solid var(--color-border);
+  color: var(--color-text-muted);
+  font-size: var(--text-xs);
+  cursor: pointer;
+  user-select: none;
+}
+.local-preview-restore:hover { color: var(--color-text-primary); background: var(--color-bg-hover); }
+
 /* 设置页实时日志面板 */
 .log-view {
   margin: 0 8px 8px;
