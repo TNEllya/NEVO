@@ -7,6 +7,7 @@ Zero external dependencies beyond the existing NEVO Python runtime.
 """
 
 import base64
+import faulthandler
 import hashlib
 import json
 import os
@@ -16,8 +17,50 @@ import sys
 import threading
 import time
 import traceback
+from collections import deque
 from http.server import HTTPServer, SimpleHTTPRequestHandler
 from socketserver import ThreadingMixIn
+
+# ---- 崩溃诊断 + 实时日志缓冲 ----
+# faulthandler：原生层崩溃（如 libsodium/cffi 段错误）时把 Python 栈
+# 打印到 stderr，便于定位 gateway 无征兆退出的根因
+faulthandler.enable()
+
+# 内存日志环形缓冲（stdout 重定向 Tee）：所有 print 输出同时进缓冲，
+# 供设置页"实时日志"面板拉取（WS 命令 log_get）
+_LOG_BUFFER = deque(maxlen=1500)
+_LOG_LOCK = threading.Lock()
+
+
+class _TeeStream:
+    """同时写原 stdout/stderr 与内存缓冲的行缓冲流。"""
+
+    def __init__(self, stream):
+        self._stream = stream
+
+    def write(self, s):
+        try:
+            with _LOG_LOCK:
+                for line in s.split('\n'):
+                    if line:
+                        _LOG_BUFFER.append(f"{time.strftime('%H:%M:%S')} {line}")
+        except Exception:
+            pass
+        try:
+            return self._stream.write(s)
+        except Exception:
+            return len(s)
+
+    def flush(self):
+        try:
+            self._stream.flush()
+        except Exception:
+            pass
+
+
+def _install_log_tee():
+    sys.stdout = _TeeStream(sys.__stdout__)
+    sys.stderr = _TeeStream(sys.__stderr__)
 
 # ---- Add NEVO client library to path ----
 _GUI_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)),
@@ -574,6 +617,16 @@ class ClientBridge:
                 c.send_file_delete_request(file_id)
                 return {"ok": True}
 
+            # ---- 实时日志（设置页日志面板）----
+            elif action == "log_get":
+                with _LOG_LOCK:
+                    return {"ok": True, "logs": list(_LOG_BUFFER)}
+
+            elif action == "log_clear":
+                with _LOG_LOCK:
+                    _LOG_BUFFER.clear()
+                return {"ok": True}
+
             # ---- 屏幕共享命令 ----
             elif action == "screen_share_start":
                 channel_id = int(params.get("channel_id", 0))
@@ -658,6 +711,13 @@ class ClientBridge:
         if action == "get_status":
             return {"ok": True, "connected": True, "in_channel": True,
                     "username": "MockUser", "channels": [], "channel_users": []}
+        if action == "log_get":
+            with _LOG_LOCK:
+                return {"ok": True, "logs": list(_LOG_BUFFER)}
+        if action == "log_clear":
+            with _LOG_LOCK:
+                _LOG_BUFFER.clear()
+            return {"ok": True}
         if action == "media_frame":
             # Mock 模式下直接丢弃媒体帧（无真实后端）
             return {"ok": True}
@@ -1614,6 +1674,8 @@ def _idle_exit_check():
 
 
 def main():
+    # 安装 stdout/stderr Tee：日志进内存缓冲（设置页实时日志 + 崩溃诊断）
+    _install_log_tee()
     print("=" * 56)
     print("  NEVO Web Client Gateway")
     print("=" * 56)

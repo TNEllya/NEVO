@@ -933,6 +933,72 @@
   }
 
   // ============================================================
+  // 实时日志面板（设置页）
+  // ============================================================
+  let _logPanelLast = '';
+
+  // 合并前端日志（NevoLog 缓冲）与 gateway 日志（WS log_get）后显示
+  async function refreshLogPanel() {
+    const view = $('log-view');
+    if (!view) return;
+    // 仅设置页可见时更新 DOM（避免后台持续重绘）
+    const page = document.querySelector('.page.active');
+    if (!page || page.id !== 'page-settings') return;
+    try {
+      const resp = await sendCommand('log_get', {});
+      const gatewayLogs = (resp && resp.ok && Array.isArray(resp.logs)) ? resp.logs.join('\n') : '';
+      const frontLogs = window.NevoLog ? window.NevoLog.getFormatted(300) : '';
+      const combined = [gatewayLogs, frontLogs].filter(Boolean).join('\n');
+      if (combined === _logPanelLast) return;
+      _logPanelLast = combined;
+      view.textContent = combined;
+      view.scrollTop = view.scrollHeight;
+    } catch (_) {}
+  }
+
+  // 导出日志到用户指定目录：优先 File System Access API（浏览器/Electron
+  // 均支持 showDirectoryPicker），不支持时回退为下载文件
+  async function exportLogs() {
+    try {
+      const resp = await sendCommand('log_get', {});
+      const gatewayLogs = (resp && resp.ok && Array.isArray(resp.logs)) ? resp.logs.join('\n') : '';
+      const frontLogs = window.NevoLog ? window.NevoLog.getFormatted(2000) : '';
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+      const content = `NEVO 日志导出 ${stamp}\n${'='.repeat(48)}\n` +
+        `[网关日志]\n${gatewayLogs || '(空)'}\n\n[客户端日志]\n${frontLogs || '(空)'}\n`;
+      const filename = `nevo_logs_${stamp}.txt`;
+
+      // 1) File System Access API：选择目录后写入（用户可指定任意目录）
+      if (window.showDirectoryPicker) {
+        try {
+          const dir = await window.showDirectoryPicker({ mode: 'readwrite' });
+          const fh = await dir.getFileHandle(filename, { create: true });
+          const w = await fh.createWritable();
+          await w.write(content);
+          await w.close();
+          toast(t('日志已导出') + ': ' + filename, 'success', 4000);
+          return;
+        } catch (e) {
+          if (e && e.name === 'AbortError') return; // 用户取消选择
+          console.warn('[LOG] showDirectoryPicker failed, falling back to download:', e);
+        }
+      }
+
+      // 2) 回退：触发下载（保存到浏览器默认下载目录）
+      const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 2000);
+      toast(t('日志已导出') + ': ' + filename, 'success', 4000);
+    } catch (e) {
+      toast(t('导出失败') + ': ' + (e.message || e), 'error');
+    }
+  }
+
+  // ============================================================
   // Screen Share / Audio Share（频道内共享）
   // ============================================================
   function updateShareButtons() {
@@ -1944,6 +2010,15 @@
     $('btn-settings').addEventListener('click', () => showPage('page-settings'));
     $('settings-back').addEventListener('click', () => showPage('page-main'));
     $('files-back').addEventListener('click', () => showPage('page-main'));
+
+    // 实时日志面板：轮询刷新（前端 console 缓冲 + gateway 内存日志）
+    $('btn-log-clear').addEventListener('click', () => {
+      if (window.NevoLog) window.NevoLog.clear();
+      sendCommand('log_clear', {});
+      $('log-view').textContent = '';
+    });
+    $('btn-log-export').addEventListener('click', exportLogs);
+    setInterval(refreshLogPanel, 2000);
 
     // Rail items
     document.querySelectorAll('.rail-item').forEach(item => {
