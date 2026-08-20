@@ -1314,6 +1314,14 @@
     };
   }
 
+  // H.264 (YUV420) 要求宽高为偶数：Chromium 的 VideoEncoder.configure
+  // 对奇数尺寸（如 1180x730）会失败，编码器 state 保持非 configured
+  // → 帧循环全部跳过 → 一帧都发不出去（"发送端看不到画面"的根因）
+  function alignEven(n) {
+    const v = Math.round(Number(n) || 0);
+    return Math.max(2, v % 2 === 0 ? v : v - 1);
+  }
+
   async function startScreenShare() {
     if (MediaState.screenActive) return;
     const shareCfg = getShareSettings();
@@ -1333,11 +1341,11 @@
       // 若在循环启动后才置位，循环立即退出导致一帧都不发送
       MediaState.screenActive = true;
 
-      // 编码尺寸：固定分辨率按设置；跟随源用实际轨道尺寸
+      // 编码尺寸：固定分辨率按设置；跟随源用实际轨道尺寸（均偶数对齐）
       const sTrack = MediaState.screenStream.getVideoTracks()[0];
       const sSettings = sTrack ? sTrack.getSettings() : {};
-      let encW = shareCfg.width || (sSettings.width || 1920);
-      let encH = shareCfg.height || (sSettings.height || 1080);
+      let encW = alignEven(shareCfg.width || sSettings.width || 1920);
+      let encH = alignEven(shareCfg.height || sSettings.height || 1080);
       const encFps = shareCfg.fps;
       const encBitrate = shareCfg.bitrate;
       let sourceFps = Math.round(sSettings.frameRate) || 30;
@@ -1397,9 +1405,10 @@
                   toEncode = new VideoFrame(shareCanvas, { timestamp: frame.timestamp });
                   frame.close();
                 } else {
-                  // 跟随源模式：窗口尺寸变化时重建编码器配置
+                  // 跟随源模式：窗口尺寸变化时重建编码器配置（偶数对齐，
+                  // 否则奇数尺寸 configure 失败导致零帧）；重建后强制关键帧
                   if (frame.codedWidth && (frame.codedWidth !== encW || frame.codedHeight !== encH)) {
-                    encW = frame.codedWidth; encH = frame.codedHeight;
+                    encW = alignEven(frame.codedWidth); encH = alignEven(frame.codedHeight);
                     MediaState.screenEncoder.configure({
                       codec: pickVideoCodec(encW, encH, encFps),
                       width: encW,
@@ -1407,6 +1416,7 @@
                       bitrate: encBitrate,
                       framerate: encFps,
                     });
+                    MediaState._screenFrameCount = 0; // 重建后下一帧为关键帧
                   }
                   toEncode = frame;
                 }
@@ -1423,7 +1433,9 @@
                     ' srcFps=' + sourceFps + ' step=' + frameStep);
                 }
               } catch (e) {
-                // 忽略编码错误
+                // 编码/重建失败：打印具体错误（此前静默吞掉导致"发送端零输出
+                // 且无日志"无法定位）
+                console.error('[MEDIA][SHARE] encode/configure error:', e && e.name ? e.name : e, e && e.message ? e.message : '');
               } finally {
                 if (toEncode && toEncode !== frame) { try { toEncode.close(); } catch (_) {} }
               }
