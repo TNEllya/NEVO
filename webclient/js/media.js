@@ -689,12 +689,17 @@
           output: (chunk, metadata) => {
             const buf = new ArrayBuffer(chunk.byteLength);
             chunk.copyTo(buf);
-            sendMediaFrame('video', buf, {
+            const extra = {
               width: vw,
               height: vh,
               fps: vf,
               keyframe: chunk.type === 'key',
-            });
+            };
+            // H.264 关键帧输出的 decoderConfig.description（avcC/SPS/PPS）
+            // 必须随帧传给接收端，否则部分 Chromium 无法初始化 decoder
+            const desc = metadata && metadata.decoderConfig && metadata.decoderConfig.description;
+            if (desc && chunk.type === 'key') extra.codec_description = arrayBufferToBase64(desc);
+            sendMediaFrame('video', buf, extra);
           },
           error: (e) => console.error('[MEDIA] VideoEncoder error:', e),
         });
@@ -951,11 +956,13 @@
             output: (frame) => renderLobbyFrame(frame, target),
             error: (e) => console.error('[MEDIA] Lobby VideoDecoder error:', e),
           });
-          target.decoder.configure({
+          const config = {
             codec,
-            width: data.width || 640,
-            height: data.height || 480,
-          });
+            codedWidth: data.width || 640,
+            codedHeight: data.height || 480,
+          };
+          if (data.codec_description) config.description = base64ToArrayBuffer(data.codec_description);
+          target.decoder.configure(config);
         }
         if (target.decoder.state !== 'configured') return;
         const chunk = new EncodedVideoChunk({
@@ -984,11 +991,13 @@
           output: (frame) => renderRemoteVideoFrame(frame),
           error: (e) => console.error('[MEDIA] VideoDecoder error:', e),
         });
-        MediaState.videoDecoder.configure({
+        const config = {
           codec,
-          width: data.width || 640,
-          height: data.height || 480,
-        });
+          codedWidth: data.width || 640,
+          codedHeight: data.height || 480,
+        };
+        if (data.codec_description) config.description = base64ToArrayBuffer(data.codec_description);
+        MediaState.videoDecoder.configure(config);
       } catch (e) { return; }
     }
     try {
@@ -1149,6 +1158,14 @@
       target._ch = data.height || 480;
       const codec = pickVideoCodec(data.width || 640, data.height || 480, data.fps || 15);
       try {
+        const decoderConfig = {
+          codec,
+          codedWidth: data.width || 640,
+          codedHeight: data.height || 480,
+        };
+        if (data.codec_description) {
+          decoderConfig.description = base64ToArrayBuffer(data.codec_description);
+        }
         target.decoder = new VideoDecoder({
           output: (frame) => renderShareFrame(frame, target),
           error: (e) => {
@@ -1163,11 +1180,10 @@
             } catch (_) {}
           },
         });
-        target.decoder.configure({
-          codec,
-          width: data.width || 640,
-          height: data.height || 480,
-        });
+        target.decoder.configure(decoderConfig);
+        console.log('[MEDIA][SHARE] decoder configured sender=' + senderId +
+          ' codec=' + decoderConfig.codec + ' size=' + decoderConfig.codedWidth + 'x' + decoderConfig.codedHeight +
+          ' description=' + (decoderConfig.description ? decoderConfig.description.byteLength : 0));
       } catch (e) { return; }
     }
     if (!target.decoder || target.decoder.state !== 'configured') return;
@@ -1359,13 +1375,16 @@
           output: (chunk, metadata) => {
             const buf = new ArrayBuffer(chunk.byteLength);
             chunk.copyTo(buf);
-            sendMediaFrame('video', buf, {
+            const extra = {
               width: encW,
               height: encH,
               fps: encFps,
               keyframe: chunk.type === 'key',
               stream: 'screen',
-            });
+            };
+            const desc = metadata && metadata.decoderConfig && metadata.decoderConfig.description;
+            if (desc && chunk.type === 'key') extra.codec_description = arrayBufferToBase64(desc);
+            sendMediaFrame('video', buf, extra);
           },
           error: (e) => console.error('[MEDIA] Screen encoder error:', e),
         });

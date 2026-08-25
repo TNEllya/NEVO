@@ -667,11 +667,13 @@ class ClientBridge:
                         height = int(params.get("height", 480))
                         fps = int(params.get("fps", 30))
                         is_keyframe = bool(params.get("keyframe", False))
-                        # stream: "camera"(0, 默认 1v1/大厅) | "screen"(2 屏幕共享) | "audio"(1 应用音频共享)
+                        codec_description = params.get("codec_description", "")
+                        # stream: "camera"(0) | "screen"(2) | "audio"(1)
                         stream = params.get("stream", "camera")
                         stream_type = {"screen": 2, "audio": 1}.get(stream, 0)
                         self._media_bridge.send_video_frame(
-                            raw, width, height, fps, 0, is_keyframe, stream_type)
+                            raw, width, height, fps, 0, is_keyframe, stream_type,
+                            codec_description)
                 return {"ok": True}
 
             else:
@@ -1080,7 +1082,7 @@ class MediaBridge:
             pass
 
     def send_video_frame(self, encoded_data, width, height, fps, frame_type, is_keyframe,
-                         stream_type=0):
+                         stream_type=0, codec_description=""):
         """将编码后的 H.264 NAL（或共享音频 Opus 帧）包装为 VideoPacketHeader + 加密。
 
         TCP 隧道优先（外网/NAT 场景 UDP 回程不可靠，与语音同链路可靠），
@@ -1118,6 +1120,13 @@ class MediaBridge:
                 header.call_id = self._call_id
                 header.tcp_tunnel = True
                 header.stream_type = stream_type
+                # 关键帧携带 WebCodecs decoderConfig.description（avcC/SPS/PPS），
+                # 接收端才能可靠初始化 H.264 decoder；音频帧不需要
+                if codec_description and stream_type != 1 and is_keyframe:
+                    try:
+                        header.codec_description = base64.b64decode(codec_description)
+                    except Exception:
+                        pass
                 header_bytes = header.SerializeToString()
                 # 视频使用相同的 encrypt（与 decrypt_simple 配对）
                 encrypted = self._crypto.encrypt(frag, header_bytes)
@@ -1466,16 +1475,19 @@ class MediaBridge:
                 "data": base64.b64encode(nal_data).decode('ascii'),
             })
             return
-        self._send_media_event("video_frame", {
+        event_data = {
             "sender_id": header.sender_id,
             "width": header.width,
             "height": header.height,
             "fps": header.fps,
             "frame_type": header.frame_type,
-            "keyframe": header.frame_type == 0,  # 0=KeyFrame, 1=DeltaFrame
+            "keyframe": header.frame_type == 0,
             "stream": "screen" if header.stream_type == 2 else "camera",
             "data": base64.b64encode(nal_data).decode('ascii'),
-        })
+        }
+        if header.codec_description:
+            event_data["codec_description"] = base64.b64encode(header.codec_description).decode('ascii')
+        self._send_media_event("video_frame", event_data)
 
     # ---- WS 事件辅助 ----
 

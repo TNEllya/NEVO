@@ -15,4 +15,5 @@ message VideoPacketHeader {
     bool tcp_tunnel = 11;
     uint64 call_id = 12;
     uint32 stream_type = 13;   // 0=Camera(默认,1v1/大厅通话), 1=SharedAudio(应用音频共享), 2=ScreenVideo(屏幕共享)
+    bytes codec_description = 14; // WebCodecs H.264 decoderConfig.description (avcC/SPS/PPS)
 }
