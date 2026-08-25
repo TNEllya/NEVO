@@ -1375,6 +1375,10 @@
           output: (chunk, metadata) => {
             const buf = new ArrayBuffer(chunk.byteLength);
             chunk.copyTo(buf);
+            // 关键帧输出监控：部分编码器（硬件/高码率）会忽略 keyFrame 请求
+            // 导致输出全是 delta，接收端等不到关键帧一直黑屏 —— 记录最近
+            // 一次 key 输出时间，超时由保活定时器强制重建编码器
+            if (chunk.type === 'key') MediaState._screenLastKeyTs = Date.now();
             const extra = {
               width: encW,
               height: encH,
@@ -1572,6 +1576,27 @@
         if (!MediaState.screenActive) return;
         if (MediaState.screenEncoder && MediaState.screenEncoder.state === 'configured' &&
             shareCanvas && shareCanvas.width > 0) {
+          // 关键帧输出监控：编码器忽略 keyFrame 请求（硬件编码器/高码率
+          // 场景）时输出全为 delta，接收端等不到关键帧一直黑屏 ——
+          // 超过 5s 无 key 输出则强制重建编码器（重置后首帧必为 key）
+          const lastKey = MediaState._screenLastKeyTs || 0;
+          if (lastKey && Date.now() - lastKey > 5000) {
+            console.warn('[MEDIA][SHARE] no key output >5s, reconfiguring encoder (was ' +
+              encW + 'x' + encH + '@' + encFps + ' bit=' + encBitrate + ')');
+            try {
+              MediaState.screenEncoder.configure({
+                codec: pickVideoCodec(encW, encH, encFps),
+                width: encW,
+                height: encH,
+                bitrate: encBitrate,
+                framerate: encFps,
+              });
+              MediaState._screenFrameCount = 0; // 重建后首帧为关键帧
+              MediaState._screenLastKeyTs = Date.now();
+            } catch (e) {
+              console.error('[MEDIA][SHARE] encoder reconfigure failed:', e && e.message ? e.message : e);
+            }
+          }
           try {
             const vf = new VideoFrame(shareCanvas, { timestamp: performance.now() * 1000 });
             MediaState.screenEncoder.encode(vf, { keyFrame: true });
