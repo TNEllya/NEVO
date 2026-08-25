@@ -836,6 +836,7 @@ class MediaBridge:
         # 视频发送端对同一 NAL 的分片共用同一 seq，双路中继会重复投递，
         # 必须按 (seq, frag_idx) 精确去重（语音的基线式去重不适用分片）。
         self._video_seen = {}
+        self._video_seen_max_seq = {}  # sender_id -> 历史最大 seq（会话重置检测）
         self._seen_lock = threading.Lock()
         # 系统音频捕获（WASAPI loopback）：Chromium loopback 不可用时的回退路径
         self._loopback_alive = False
@@ -1230,9 +1231,24 @@ class MediaBridge:
         双路中继会重复投递同一分片，必须精确到分片去重。
         有界集合（防止长时间运行内存膨胀）；不采用语音的基线式判断
         （视频分片乱序到达时基线式会把后续分片误判为重复）。
+
+        会话重置检测：发送端 gateway 重启后 _video_seq 归 0，新会话的
+        (sender, 小 seq) 与旧会话记录冲突会被整体误判为重复 —— seq 回退
+        超过 256（与语音 _SEEN_RESET_GAP 一致；正常乱序回退仅几帧）时
+        清空其全部去重记录并放行（user_joined 的 reset_sender 双保险）。
         """
-        key = (int(sender_id), int(seq), int(fragment_index))
+        sid = int(sender_id)
+        key = (sid, int(seq), int(fragment_index))
         with self._seen_lock:
+            max_seq = self._video_seen_max_seq.get(sid, -1)
+            if max_seq >= 0 and max_seq - int(seq) >= 256:
+                # 大幅回退 = 发送端新会话：清空该 sender 的全部去重记录
+                for k in [k for k in self._video_seen if k[0] == sid]:
+                    del self._video_seen[k]
+                self._video_seen_max_seq[sid] = int(seq)
+                return False
+            if int(seq) > max_seq:
+                self._video_seen_max_seq[sid] = int(seq)
             if key in self._video_seen:
                 return True
             self._video_seen[key] = True
@@ -1246,6 +1262,10 @@ class MediaBridge:
         并清空其视频分片重组缓冲，避免新旧会话的相同序号分片被混拼。"""
         with self._seen_lock:
             self._voice_seen.pop(sender_id, None)
+            # 视频/共享帧去重：清该 sender 的全部分片记录与会话基线
+            for k in [k for k in self._video_seen if k[0] == int(sender_id)]:
+                del self._video_seen[k]
+            self._video_seen_max_seq.pop(int(sender_id), None)
         self._reassembler.reset_sender(sender_id)
 
     def _on_tcp_voice_frame(self, payload: bytes):
