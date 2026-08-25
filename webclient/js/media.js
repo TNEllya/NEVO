@@ -1428,6 +1428,7 @@
                   // 否则奇数尺寸 configure 失败导致零帧）；重建后强制关键帧
                   if (frame.codedWidth && (frame.codedWidth !== encW || frame.codedHeight !== encH)) {
                     encW = alignEven(frame.codedWidth); encH = alignEven(frame.codedHeight);
+                    if (shareCanvas) { shareCanvas.width = encW; shareCanvas.height = encH; }
                     MediaState.screenEncoder.configure({
                       codec: pickVideoCodec(encW, encH, encFps),
                       width: encW,
@@ -1437,6 +1438,18 @@
                     });
                     MediaState._screenFrameCount = 0; // 重建后下一帧为关键帧
                   }
+                  // 保存最后画面到 canvas：屏幕静止时 Chromium 桌面捕获不产
+                  // 新帧，中途加入的接收端等不到关键帧会一直黑屏 —— 关键帧
+                  // 保活定时器用此 canvas 定时重发关键帧
+                  if (!shareCanvas) {
+                    shareCanvas = document.createElement('canvas');
+                    shareCanvas.width = encW; shareCanvas.height = encH;
+                    shareCtx = shareCanvas.getContext('2d', { alpha: false });
+                  }
+                  if (shareCanvas.width !== encW || shareCanvas.height !== encH) {
+                    shareCanvas.width = encW; shareCanvas.height = encH;
+                  }
+                  shareCtx.drawImage(frame, 0, 0, encW, encH);
                   toEncode = frame;
                 }
                 // 关键帧间隔 15 帧：更快出画面/恢复（@15fps=1s，@30fps=0.5s）
@@ -1456,6 +1469,9 @@
                 // 且无日志"无法定位）
                 console.error('[MEDIA][SHARE] encode/configure error:', e && e.name ? e.name : e, e && e.message ? e.message : '');
               } finally {
+                // encode() 会拷贝帧数据，调用后帧即可释放（native 路径此前
+                // 未 close 导致逐帧泄漏）
+                try { frame.close(); } catch (_) {}
                 if (toEncode && toEncode !== frame) { try { toEncode.close(); } catch (_) {} }
               }
             }
@@ -1548,6 +1564,26 @@
         console.error('[MEDIA] Local preview failed:', e);
       }
 
+      // 关键帧保活：屏幕静止时 Chromium 桌面捕获不产新帧，发送端无帧可发，
+      // 中途加入的接收端会因等不到关键帧而一直黑屏 —— 定时用最后画面
+      // 重发一帧关键帧，保证接收端 3 秒内出画面
+      if (MediaState._screenKeyKeepalive) clearInterval(MediaState._screenKeyKeepalive);
+      MediaState._screenKeyKeepalive = setInterval(() => {
+        if (!MediaState.screenActive) return;
+        if (MediaState.screenEncoder && MediaState.screenEncoder.state === 'configured' &&
+            shareCanvas && shareCanvas.width > 0) {
+          try {
+            const vf = new VideoFrame(shareCanvas, { timestamp: performance.now() * 1000 });
+            MediaState.screenEncoder.encode(vf, { keyFrame: true });
+            vf.close();
+            MediaState._screenFrameCount = (MediaState._screenFrameCount || 0) + 1;
+            console.log('[MEDIA][SHARE] keyframe keepalive sent (idle screen)');
+          } catch (e) {
+            console.error('[MEDIA][SHARE] keyframe keepalive error:', e && e.message ? e.message : e);
+          }
+        }
+      }, 3000);
+
       console.log('[MEDIA] Screen share started');
     } catch (e) {
       // 失败时重置标志，避免"再次点击无法启动"
@@ -1560,6 +1596,11 @@
   function stopScreenShare() {
     MediaState.screenActive = false;
     MediaState._screenFrameCount = 0;
+    // 停止关键帧保活定时器
+    if (MediaState._screenKeyKeepalive) {
+      clearInterval(MediaState._screenKeyKeepalive);
+      MediaState._screenKeyKeepalive = null;
+    }
     // 移除本地预览（发起端自看画面）
     if (MediaState._localPreviewRestore) {
       try { MediaState._localPreviewRestore.remove(); } catch (_) {}
