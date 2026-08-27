@@ -1,7 +1,7 @@
 {
   "name": "nevo-web-client",
   "version": "0.0.2-beta.0",
-  "buildVersion": "BETA0.0.7",
+  "buildVersion": "BETA0.0.8",
   "description": "NEVO Web Client — Discord-style frontend with Python gateway backend",
   "main": "main.js",
   "author": "NEVO",
@@ -21,7 +21,7 @@
   "build": {
     "appId": "com.nevo.webclient",
     "productName": "NEVO",
-    "buildVersion": "BETA0.0.7",
+    "buildVersion": "BETA0.0.8",
     "directories": {
       "output": "../../NEVO"
     },
@@ -31,7 +31,8 @@
       "preload.js",
       "updater.js",
       "apply_update.js",
-      "app-icon.ico"
+      "app-icon.ico",
+      "splash/**/*"
     ],
     "extraResources": [
       {

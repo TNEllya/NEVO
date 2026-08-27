@@ -55,13 +55,14 @@ const ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex');
 // 轮换原因：旧私钥（对应下方 LEGACY 公钥）丢失，无法再签发可验证的清单。
 // 对应私钥仅由发布流水线持有（环境变量 NEVO_RELEASE_KEY_HEX，64 字符 hex 种子），
 // 严禁将私钥写入仓库或任何客户端代码。
-let PUBLIC_KEY_HEX = 'd7ea51bee0fe9547c2f41bddfcb6bf48ea75c84c5286a7ee8d3dcf8a66afd608';
+// 当前主公钥（2026-08-28 轮换）：对应私钥 seed 仅在发布会话展示给用户保管
+let PUBLIC_KEY_HEX = '159b0b382c9dde0ec8f174b41c2d3047dd748d9f7347e13868a8f0d767502d98';
 
-// 历史轮换公钥（兼容验证）：旧公钥 2b9c... 在 2026-08-14 密钥轮换前使用。
-// 保留它以兼容旧私钥签发的历史清单（若私钥日后找回），验证时任一公钥通过即成功。
-// 安全警告：仅保留可信的历史公钥；一旦某公钥对应私钥泄露，必须从本列表移除。
+// 历史轮换公钥（兼容验证）：保留旧公钥以兼容旧私钥签发的历史清单，
+// 验证时任一公钥通过即成功。安全警告：私钥泄露的公钥必须移出本列表。
 const LEGACY_PUBLIC_KEYS_HEX = [
   '2b9c2782c3016a9e4bfedf75b1648fc6e54686a4b2529130eb946789d93dd6fc',
+  'd7ea51bee0fe9547c2f41bddfcb6bf48ea75c84c5286a7ee8d3dcf8a66afd608',
 ];
 
 let _pubKeyObject = null;
