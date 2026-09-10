@@ -164,3 +164,6 @@ webclient/build_pyinstaller/
 
 # ZCode 工具会话文件
 .zcode/
+
+# WorkBuddy 工具本地数据（项目记忆等）
+.workbuddy/
