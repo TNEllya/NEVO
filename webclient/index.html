@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>NEVO — 安全语音通信</title>
-  <link rel="stylesheet" href="css/theme.css?v=7">
+  <link rel="stylesheet" href="css/theme.css?v=8">
 </head>
 <body>
 
@@ -31,71 +31,19 @@
 </div>
 
 <!-- ============================================================
-     Page: Connect (Login)
+     Page: Main (Voice + Chat) — 应用默认页（Discord 式：左栏服务器直连）
      ============================================================ -->
-<div class="page active" id="page-connect">
-  <div class="connect-glow"></div>
-  <div class="connect-card slide-up">
-    <div class="connect-logo"><span>N</span></div>
-    <h1 class="heading-xl" style="text-align:center; margin-bottom:8px;" data-i18n="连接到服务器">连接到服务器</h1>
-    <p class="body-md" style="text-align:center; margin-bottom:32px; color:var(--color-text-muted); font-size:var(--text-sm);" data-i18n="输入服务器地址和你的用户名开始安全通话">
-      输入服务器地址和你的用户名开始安全通话
-    </p>
-
-    <div class="connect-error" id="connect-error"></div>
-
-    <form id="connect-form" autocomplete="off" style="display:flex; flex-direction:column; gap:20px;" onsubmit="return false;">
-      <div>
-        <label class="nevo-label" data-i18n="服务器地址">服务器地址</label>
-        <div style="display:flex; gap:8px;">
-          <input type="text" id="input-host" class="nevo-input mono" placeholder="127.0.0.1" value="127.0.0.1" style="flex:1;">
-          <input type="text" id="input-port" class="nevo-input mono" placeholder="24430" value="24430" style="width:88px; flex-shrink:0;">
-        </div>
-      </div>
-      <div>
-        <label class="nevo-label" data-i18n="用户名">用户名</label>
-        <input type="text" id="input-username" class="nevo-input" data-i18n-placeholder="用户名" placeholder="输入你的用户名" maxlength="32">
-      </div>
-      <div>
-        <div style="display:flex; align-items:center; gap:8px; margin-bottom:6px;">
-          <label class="nevo-label" style="margin-bottom:0;" data-i18n="密码">密码</label>
-          <span style="font-size:var(--text-xs); color:var(--color-text-muted);" data-i18n="可选">可选</span>
-        </div>
-        <input type="password" id="input-password" class="nevo-input" data-i18n-placeholder="密码" placeholder="服务器密码">
-      </div>
-      <button type="button" class="nevo-btn nevo-btn-primary" id="btn-connect" style="width:100%; padding:12px;" data-i18n="连接">
-        连接
-      </button>
-    </form>
-
-    <!-- Server Quick Access (favorites + recent) -->
-    <div class="server-quick-access" id="server-quick-access" style="display:none;">
-      <div class="sqa-tabs">
-        <button class="sqa-tab active" data-sqa-tab="favorites" data-i18n="收藏">收藏</button>
-        <button class="sqa-tab" data-sqa-tab="recent" data-i18n="最近">最近</button>
-      </div>
-      <div class="sqa-list" id="sqa-list"></div>
-    </div>
-
-    <div style="display:flex; align-items:center; justify-content:center; gap:16px; margin-top:24px; padding-top:20px; border-top:1px solid var(--color-border);">
-      <a href="#" id="link-advanced-settings" style="font-size:var(--text-sm); color:var(--color-text-muted); text-decoration:none; cursor:pointer;" data-i18n="高级设置">高级设置</a>
-      <span style="color:var(--color-border-light);">|</span>
-      <a href="#" id="link-help" style="font-size:var(--text-sm); color:var(--color-text-muted); text-decoration:none; cursor:pointer;" data-i18n="使用帮助">使用帮助</a>
-    </div>
-  </div>
-  <p style="position:absolute; bottom:20px; left:50%; transform:translateX(-50%); font-size:var(--text-xs); color:var(--color-text-muted); font-family:var(--font-mono);">
-    NEVO <span id="app-version-footer">dev</span>
-  </p>
-</div>
-
-<!-- ============================================================
-     Page: Main (Voice + Chat)
-     ============================================================ -->
-<div class="page" id="page-main">
+<div class="page active" id="page-main">
 
   <!-- Column 1: Server Rail (72px) -->
   <nav class="server-rail">
-    <div class="rail-logo">N</div>
+    <!-- 已保存服务器图标（JS 渲染，点击直连） -->
+    <div class="rail-servers" id="rail-servers"></div>
+    <div class="rail-separator"></div>
+    <!-- 添加服务器 -->
+    <div class="rail-item rail-add-server" id="rail-add-server" data-i18n-title="添加服务器">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+    </div>
     <div class="rail-separator"></div>
     <div class="rail-item" data-i18n-title="服务器" data-rail="home">
       <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/></svg>
@@ -822,12 +770,50 @@
   </div>
 </div>
 
+<!-- ============================================================
+     Modal: Add Server（Discord 式添加/直连服务器）
+     ============================================================ -->
+<div class="modal-overlay" id="add-server-overlay">
+  <div class="modal-card add-server-card">
+    <div class="modal-header">
+      <span class="modal-title" data-i18n="添加服务器">添加服务器</span>
+      <button class="modal-close" id="add-server-close">×</button>
+    </div>
+    <div class="modal-body">
+      <div class="connect-error" id="add-server-error"></div>
+      <form id="add-server-form" autocomplete="off" style="display:flex; flex-direction:column; gap:16px;" onsubmit="return false;">
+        <div>
+          <label class="nevo-label" data-i18n="服务器地址">服务器地址</label>
+          <div style="display:flex; gap:8px;">
+            <input type="text" id="add-host" class="nevo-input mono" placeholder="127.0.0.1" value="127.0.0.1" style="flex:1;">
+            <input type="text" id="add-port" class="nevo-input mono" placeholder="24430" value="24430" style="width:88px; flex-shrink:0;">
+          </div>
+        </div>
+        <div>
+          <label class="nevo-label" data-i18n="用户名">用户名</label>
+          <input type="text" id="add-username" class="nevo-input" data-i18n-placeholder="用户名" placeholder="输入你的用户名" maxlength="32">
+        </div>
+        <div>
+          <div style="display:flex; align-items:center; gap:8px; margin-bottom:6px;">
+            <label class="nevo-label" style="margin-bottom:0;" data-i18n="密码">密码</label>
+            <span style="font-size:var(--text-xs); color:var(--color-text-muted);" data-i18n="可选">可选</span>
+          </div>
+          <input type="password" id="add-password" class="nevo-input" data-i18n-placeholder="密码" placeholder="服务器密码">
+        </div>
+        <button type="button" class="nevo-btn nevo-btn-primary" id="add-server-submit" style="width:100%; padding:12px;" data-i18n="连接">
+          连接
+        </button>
+      </form>
+    </div>
+  </div>
+</div>
+
 <!-- Toast container -->
 <div class="toast-container" id="toast-container"></div>
 
-<script src="js/i18n.js?v=7"></script>
-<script src="js/logging.js?v=7"></script>
-<script src="js/media.js?v=7"></script>
-<script src="js/app.js?v=7"></script>
+<script src="js/i18n.js?v=8"></script>
+<script src="js/logging.js?v=8"></script>
+<script src="js/media.js?v=8"></script>
+<script src="js/app.js?v=8"></script>
 </body>
 </html>

@@ -14,6 +14,68 @@ let mainWindow = null;
 let gatewayProcess = null;
 let isQuitting = false;
 
+// ============================================================
+// 启动动画（splash）：550×330 透明无边框窗口，应用就绪后最先显示。
+// 进度经 IPC 驱动 splash.html 的 NevoSplash API；
+// 主窗口 ready-to-show 时 finish()（补满 → 淡出 → 页面自行关窗）。
+// ============================================================
+const SPLASH_DIR = path.join(__dirname, 'splash');
+let splashWindow = null;
+
+function splashSend(channel, ...args) {
+  if (splashWindow && !splashWindow.isDestroyed()) {
+    splashWindow.webContents.send(channel, ...args);
+  }
+}
+function splashProgress(v) { splashSend('splash:progress', v); }
+function splashIndeterminate(on = true) { splashSend('splash:indeterminate', on); }
+function splashFinish() { splashSend('splash:finish'); }
+
+function createSplash() {
+  const htmlPath = path.join(SPLASH_DIR, 'splash.html');
+  if (!fs.existsSync(htmlPath)) return; // splash 资源缺失时不阻塞启动
+  splashWindow = new BrowserWindow({
+    width: 550,
+    height: 330,
+    frame: false,
+    transparent: true,
+    resizable: false,
+    movable: true,
+    alwaysOnTop: true,
+    skipTaskbar: true,
+    focusable: false,
+    show: true,
+    webPreferences: {
+      contextIsolation: true,
+      nodeIntegration: false,
+      preload: path.join(SPLASH_DIR, 'splash-preload.js'),
+    },
+  });
+  splashWindow.setIgnoreMouseEvents(true); // 纯展示，点击穿透
+  splashWindow.center();                   // 屏幕居中显示（默认级联定位会偏移）
+  splashWindow.loadFile(htmlPath);
+  splashWindow.on('closed', () => { splashWindow = null; });
+  console.log('[NEVO] Splash window shown');
+}
+
+function closeSplash() {
+  splashFinish();
+  // 淡出动画由 splash 页面自行播放（~380ms），这里做销毁兜底
+  setTimeout(() => {
+    if (splashWindow && !splashWindow.isDestroyed()) splashWindow.destroy();
+    splashWindow = null;
+  }, 1200);
+}
+
+// 待启动动画完全播完（splash 窗口关闭）后再显示主窗口，两段不重叠
+function showMainWindowAfterSplash() {
+  if (!mainWindow || mainWindow.isDestroyed() || mainWindow.isVisible()) return;
+  if (splashWindow && !splashWindow.isDestroyed()) splashWindow.destroy();
+  splashWindow = null;
+  console.log('[NEVO] Splash gone, showing main window');
+  mainWindow.show();
+}
+
 // Determine the gateway executable path.
 // In packaged app: process.resourcesPath/nevo_gateway/nevo_gateway.exe
 // In dev (running from electron/ dir): ../build_pyinstaller/nevo_gateway/nevo_gateway.exe
@@ -142,6 +204,8 @@ function killProcessTree(pid) {
 }
 
 async function createWindow() {
+  splashProgress(0.1);
+
   // Check if gateway is already running (e.g. from a previous instance)
   const alreadyRunning = await isPortInUse(GATEWAY_PORT, GATEWAY_HOST);
 
@@ -149,13 +213,19 @@ async function createWindow() {
     startGateway();
     try {
       console.log('[NEVO] Waiting for gateway to be ready...');
+      splashIndeterminate(true); // 网关冷启动时长不可量化 → 往返扫动
       await waitForGateway();
+      splashIndeterminate(false);
       console.log('[NEVO] Gateway is ready!');
+      splashProgress(0.85);
     } catch (err) {
+      splashIndeterminate(false);
+      splashProgress(0.5);
       console.error('[NEVO] Failed to start gateway:', err.message);
     }
   } else {
     console.log('[NEVO] Gateway already running, connecting to it.');
+    splashProgress(0.5);
   }
 
   const appIcon = fs.existsSync(path.join(__dirname, 'app-icon.ico'))
@@ -165,6 +235,7 @@ async function createWindow() {
   mainWindow = new BrowserWindow({
     width: 1280,
     height: 800,
+    show: false,                        // 首帧就绪前隐藏，启动期由 splash 覆盖
     minWidth: 900,
     minHeight: 600,
     title: 'NEVO',
@@ -192,6 +263,28 @@ async function createWindow() {
   }
 
   mainWindow.loadURL(GATEWAY_URL);
+
+  // 主窗口首帧渲染完成：先播完 splash 收尾（补满→淡出→关窗），
+  // 待 splash 窗口关闭后才显示主窗口——不重叠，杜绝“动画未播完页面先露出来”
+  mainWindow.once('ready-to-show', () => {
+    console.log('[NEVO] Main window ready-to-show, playing splash outro first');
+    closeSplash();
+    if (splashWindow && !splashWindow.isDestroyed()) {
+      splashWindow.once('closed', showMainWindowAfterSplash);
+      // 兜底：splash 页面异常未自关时强制交接
+      setTimeout(showMainWindowAfterSplash, 1600);
+    } else {
+      showMainWindowAfterSplash();
+    }
+  });
+  // 兜底：ready-to-show 异常未触发时强制交接，避免卡在启动画面
+  setTimeout(() => {
+    if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.isVisible()) {
+      console.warn('[NEVO] ready-to-show timeout, force handover');
+      closeSplash();
+      showMainWindowAfterSplash();
+    }
+  }, 15000);
 
   // 屏幕/音频共享：显示源选择 handler（必须在窗口创建后、loadURL 前后皆可）
   setupDisplayMediaHandler(mainWindow);
@@ -270,7 +363,10 @@ if (!gotTheLock) {
     }
   });
 
-  app.whenReady().then(createWindow);
+  app.whenReady().then(() => {
+    createSplash();
+    createWindow();
+  });
 
   app.on('window-all-closed', () => {
     if (process.platform !== 'darwin') {

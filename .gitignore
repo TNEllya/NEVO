@@ -154,6 +154,8 @@ test/
 # 运行时/临时目录
 .nevo_update/
 .tmp/
+t-log/
+*.tmp
 
 # PyInstaller 打包产物
 src/server/gui_python/dist/

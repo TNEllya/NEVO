@@ -77,6 +77,8 @@
     // Server quick access
     serverFavorites: [],
     serverRecent: [],
+    // 当前连接的服务器（host:port），用于左栏高亮
+    activeServerKey: null,
   };
 
   // Expose state for media.js
@@ -282,7 +284,7 @@
         stopShareLobbyTimer();
         if (window.NevoMedia) window.NevoMedia.setShareLobbyGrid(null);
       }
-      showPage('page-connect');
+      resetDisconnectedUI();
     } else if (newState === 'connected') {
       state.connected = true;
       state.inChannel = false;
@@ -1307,47 +1309,63 @@
   // ============================================================
   // Actions
   // ============================================================
-  async function doLogin() {
+  // 连接到服务器（Discord 式：弹窗提交或左栏图标直连共用）
+  async function connectToServer({ host, port, username, password }) {
+    const resp = await sendCommand('login', { host, port, username, password });
+    if (!resp.ok) return resp;
+    state.username = resp.username || username;
+    state.userId = resp.user_id || 0;
+    state.isAdmin = resp.is_admin || false;
+    state.connected = true;
+    state.activeServerKey = serverKey(host, port);
+    // 记录网关下发的真实服务器名（左栏 tooltip 用），并持久化
+    upsertSavedServer({ host, port, username, password, name: state.serverName });
+    syncCurrentChannel();
+    renderRailServers();
+    updateMyStatus();
+    showPage('page-main');
+    toast(`${t('已连接')} ${state.username}`, 'success');
+    addSystemMessage(t('欢迎来到 NEVO 服务器'));
+    if (getSetting('msg_sound', true) && window.NevoMedia) window.NevoMedia.playSound('connect');
+    if (getSetting('desktop_notify', false) && window.NevoMedia) window.NevoMedia.requestNotificationPermission();
+    return resp;
+  }
+
+  // 添加服务器弹窗提交
+  async function doAddServerLogin() {
+    const host = $('add-host').value.trim() || '127.0.0.1';
+    const port = parseInt($('add-port').value.trim() || '24430', 10);
+    const username = $('add-username').value.trim();
+    const password = $('add-password').value;
+    const errBox = $('add-server-error');
+    errBox.classList.remove('show');
+    if (!username) { errBox.textContent = t('请输入用户名'); errBox.classList.add('show'); return; }
+    const btn = $('add-server-submit');
+    btn.disabled = true; btn.textContent = t('连接中...');
     try {
-      const host = $('input-host').value.trim() || '127.0.0.1';
-      const port = parseInt($('input-port').value.trim() || '24430', 10);
-      const username = $('input-username').value.trim();
-      const password = $('input-password').value;
-      if (!username) { $('connect-error').textContent = t('请输入用户名'); $('connect-error').classList.add('show'); return; }
-      $('connect-error').classList.remove('show');
-      const btn = $('btn-connect');
-      btn.disabled = true; btn.textContent = t('连接中...');
-      console.log('[LOGIN] Sending login command', { host, port, username, wsReady: state.ws ? state.ws.readyState : null });
-      const resp = await sendCommand('login', { host, port, username, password });
-      console.log('[LOGIN] Response:', resp);
+      const resp = await connectToServer({ host, port, username, password });
       if (resp.ok) {
-        state.username = resp.username || username;
-        state.userId = resp.user_id || 0;
-        state.isAdmin = resp.is_admin || false;
-        state.connected = true;
-        syncCurrentChannel();
-        // Save to recent servers
-        saveRecentServer(host, port, username);
-        renderServerQuickAccess();
-        updateMyStatus();
-        showPage('page-main');
-        toast(`${t('已连接')} ${state.username}`, 'success');
-        addSystemMessage(t('欢迎来到 NEVO 服务器'));
-        if (getSetting('msg_sound', true) && window.NevoMedia) window.NevoMedia.playSound('connect');
-        // Request notification permission if enabled
-        if (getSetting('desktop_notify', false) && window.NevoMedia) window.NevoMedia.requestNotificationPermission();
+        closeAddServerModal();
       } else {
-        $('connect-error').textContent = resp.error || t('连接失败');
-        $('connect-error').classList.add('show');
+        errBox.textContent = resp.error || t('连接失败');
+        errBox.classList.add('show');
         toast(resp.error || t('连接失败'), 'error');
       }
-      btn.disabled = false; btn.textContent = t('连接');
     } catch (err) {
       console.error('[LOGIN] Error:', err);
       toast('Login error: ' + err.message, 'error');
-      const btn = $('btn-connect');
-      if (btn) { btn.disabled = false; btn.textContent = t('连接'); }
+    } finally {
+      btn.disabled = false; btn.textContent = t('连接');
     }
+  }
+
+  function openAddServerModal() {
+    $('add-server-error').classList.remove('show');
+    $('add-server-overlay').classList.add('show');
+    setTimeout(() => $('add-username').focus(), 50);
+  }
+  function closeAddServerModal() {
+    $('add-server-overlay').classList.remove('show');
   }
 
   async function joinChannel(channelId) {
@@ -1604,14 +1622,36 @@
     state.inChannel = false;
     state.channels = [];
     state.channelUsers = [];
-    showPage('page-connect');
+    resetDisconnectedUI();
     if (getSetting('msg_sound', true) && window.NevoMedia) window.NevoMedia.playSound('disconnect');
   }
 
+  // 断开后回到主界面（不跳登录页）：清空频道/消息，左栏取消高亮，
+  // 用户可点击左栏服务器图标直连或 "+" 添加新服务器
+  function resetDisconnectedUI() {
+    state.activeServerKey = null;
+    state.currentChannelId = 0;
+    state.currentChannelName = '';
+    state.channels = [];
+    state.channelUsers = [];
+    const channelList = $('channel-list');
+    if (channelList) channelList.innerHTML = '';
+    const messages = $('messages');
+    if (messages) messages.innerHTML = '';
+    const chatInput = $('chat-input');
+    if (chatInput) chatInput.disabled = true;
+    renderVoiceUsers();
+    renderRailServers();
+    updateMyStatus();
+    showPage('page-main');
+  }
+
   // ============================================================
-  // Server Quick Access (favorites + recent)
+  // Discord 式服务器栏（左栏图标直连）
   // ============================================================
   const SERVERS_KEY = 'nevo_servers';
+
+  function serverKey(host, port) { return host + ':' + port; }
 
   function loadSavedServers() {
     try {
@@ -1629,54 +1669,69 @@
     } catch (_) {}
   }
 
-  function saveRecentServer(host, port, username) {
-    const entry = { host, port, username, time: Date.now() };
-    state.serverRecent = state.serverRecent.filter(s => !(s.host === host && s.port === port));
-    state.serverRecent.unshift(entry);
-    state.serverRecent = state.serverRecent.slice(0, 5);
+  // 新增/更新服务器（按 host:port 去重，保留用户改过的名称）。
+  // 注意：密码保存在本机 localStorage 以支持左栏一键直连（桌面本地应用场景）。
+  function upsertSavedServer({ host, port, username, password, name }) {
+    const key = serverKey(host, port);
+    const existing = state.serverFavorites.find(f => serverKey(f.host, f.port) === key);
+    if (existing) {
+      existing.username = username;
+      if (password) existing.password = password;
+      if (name && (!existing.name || existing.name === 'NEVO Server')) existing.name = name;
+    } else {
+      state.serverFavorites.push({ host, port, username, password, name: name || '' });
+    }
     saveSavedServers();
   }
 
-  function renderServerQuickAccess() {
-    const container = $('server-quick-access');
-    const list = $('sqa-list');
-    const activeTabEl = document.querySelector('.sqa-tab.active');
-    const activeTab = activeTabEl && activeTabEl.dataset ? activeTabEl.dataset['sqa-tab'] : 'favorites';
-    const servers = activeTab === 'favorites' ? state.serverFavorites : state.serverRecent;
-    if (servers.length === 0) {
-      container.style.display = 'none';
-      return;
-    }
-    container.style.display = 'block';
-    list.innerHTML = '';
-    servers.forEach(s => {
-      const connectBtn = el('button', { class: 'sqa-connect' }, t('连接'));
-      connectBtn.addEventListener('click', () => {
-        $('input-host').value = s.host;
-        $('input-port').value = s.port;
-        $('input-username').value = s.username || '';
-        doLogin();
+  function removeSavedServer(key) {
+    state.serverFavorites = state.serverFavorites.filter(f => serverKey(f.host, f.port) !== key);
+    saveSavedServers();
+  }
+
+  function renderRailServers() {
+    const box = $('rail-servers');
+    if (!box) return;
+    box.innerHTML = '';
+    state.serverFavorites.forEach(s => {
+      const key = serverKey(s.host, s.port);
+      const active = key === state.activeServerKey;
+      // 网关不会下发服务器名，默认名无区分度 → tooltip 直接用 host:port
+      const label = (s.name && s.name !== 'NEVO Server') ? s.name : key;
+      const item = el('div', {
+        class: 'rail-item rail-server' + (active ? ' active' : ''),
+        title: label,
+      }, getInitials(label));
+      if (active) item.appendChild(el('span', { class: 'rs-dot' }));
+      item.addEventListener('click', () => onRailServerClick(s));
+      // 右键删除该服务器（连同保存的凭据）
+      item.addEventListener('contextmenu', (e) => {
+        e.preventDefault();
+        if (confirm(t('确定要删除服务器 {0} 吗？', label))) {
+          if (active) { disconnect(); }
+          removeSavedServer(key);
+          renderRailServers();
+        }
       });
-      const starBtn = el('button', { class: 'sqa-star' }, state.serverFavorites.some(f => f.host === s.host && f.port === s.port) ? '★' : '☆');
-      starBtn.addEventListener('click', () => toggleFavorite(s));
-      const item = el('div', { class: 'sqa-item' }, [
-        el('div', { class: 'sqa-info' }, [
-          el('div', { class: 'sqa-host' }, s.host + ':' + s.port),
-          el('div', { class: 'sqa-user' }, s.username || ''),
-        ]),
-        connectBtn,
-        starBtn,
-      ]);
-      list.appendChild(item);
+      box.appendChild(item);
     });
   }
 
-  function toggleFavorite(server) {
-    const idx = state.serverFavorites.findIndex(f => f.host === server.host && f.port === server.port);
-    if (idx >= 0) state.serverFavorites.splice(idx, 1);
-    else state.serverFavorites.push({ host: server.host, port: server.port, username: server.username });
-    saveSavedServers();
-    renderServerQuickAccess();
+  async function onRailServerClick(s) {
+    const key = serverKey(s.host, s.port);
+    if (state.connected && key === state.activeServerKey) {
+      toast(`${t('已连接')} ${s.name || key}`, 'info', 2000);
+      return;
+    }
+    if (state.connected) {
+      // Discord 式直接切换：断开当前服务器后直连目标
+      await disconnect();
+    }
+    const resp = await connectToServer({
+      host: s.host, port: s.port,
+      username: s.username || '', password: s.password || '',
+    });
+    if (!resp.ok) toast(resp.error || t('连接失败'), 'error');
   }
 
   // ============================================================
@@ -1965,20 +2020,14 @@
   // Event listeners
   // ============================================================
   function initEventListeners() {
-    // Connect form (submit + button click 都触发登录)
-    $('connect-form').addEventListener('submit', (e) => { e.preventDefault(); doLogin(); });
-    $('btn-connect').addEventListener('click', (e) => { e.preventDefault(); doLogin(); });
-    $('link-advanced-settings').addEventListener('click', (e) => { e.preventDefault(); toast(t('高级设置暂未开放，请使用默认参数连接'), 'info'); });
-    $('link-help').addEventListener('click', (e) => { e.preventDefault(); toast(t('使用帮助：输入服务器地址与用户名后点击连接即可。语音/视频需加入频道后使用。'), 'info', 5000); });
-
-    // SQA tabs
-    document.querySelectorAll('.sqa-tab').forEach(tab => {
-      tab.addEventListener('click', () => {
-        document.querySelectorAll('.sqa-tab').forEach(t => t.classList.remove('active'));
-        tab.classList.add('active');
-        renderServerQuickAccess();
-      });
+    // 添加服务器弹窗（左栏 "+" 按钮）
+    $('rail-add-server').addEventListener('click', openAddServerModal);
+    $('add-server-close').addEventListener('click', closeAddServerModal);
+    $('add-server-overlay').addEventListener('click', (e) => {
+      if (e.target === $('add-server-overlay')) closeAddServerModal();
     });
+    $('add-server-form').addEventListener('submit', (e) => { e.preventDefault(); doAddServerLogin(); });
+    $('add-server-submit').addEventListener('click', (e) => { e.preventDefault(); doAddServerLogin(); });
 
     // Chat input
     $('chat-input').addEventListener('keydown', (e) => {
@@ -2033,7 +2082,7 @@
         const action = item.dataset.rail;
         if (action === 'settings') showPage('page-settings');
         else if (action === 'disconnect') { if (confirm(t('确定要断开连接吗？'))) disconnect(); }
-        else if (action === 'home') { toast(state.connected ? `${t('已连接服务器，当前用户')}：${state.username}` : t('尚未连接到服务器'), 'info', 2000); }
+        else if (action === 'home') { toast(state.connected ? `${t('已连接服务器，当前用户')}：${state.username}` : t('尚未连接到服务器，点击 + 添加服务器'), 'info', 2500); }
         else if (action === 'admin') openAdminPanel();
         else if (action === 'files') { showPage('page-files'); loadFileList(); }
       });
@@ -2424,9 +2473,9 @@
   // ============================================================
   function init() {
     try {
-      // Load saved servers
+      // Load saved servers（Discord 式左栏直连列表）
       loadSavedServers();
-      renderServerQuickAccess();
+      renderRailServers();
       // Apply theme
       applyTheme(getSetting('theme', 'dark'));
       // Apply i18n
