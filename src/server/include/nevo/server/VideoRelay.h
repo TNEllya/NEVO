@@ -73,9 +73,15 @@ private:
         const boost::asio::ip::udp::endpoint& ep) const;
     std::optional<UserId> findUserByEndpointLocked(
         const boost::asio::ip::udp::endpoint& ep) const;
-    std::vector<boost::asio::ip::udp::endpoint> getChannelPeersLocked(
-        UserId sender_id, ChannelId channel_id,
-        const std::string& sender_endpoint_key) const;
+    /// 中继目标：按用户聚合，避免同一用户多设备/多路径在转发循环中重复出现。
+    /// udp_endpoints 可能为空（纯 TCP 隧道接收者），此时只能经 TCP 会话下发。
+    struct VideoPeerTarget {
+        UserId user_id;
+        std::vector<boost::asio::ip::udp::endpoint> udp_endpoints;
+    };
+
+    std::vector<VideoPeerTarget> getChannelPeersLocked(
+        UserId sender_id, ChannelId channel_id) const;
     std::shared_ptr<VoiceCrypto> getOrCreateCryptoForUserLocked(UserId user_id);
     void _dumpClientMap();
 

@@ -2,7 +2,25 @@
 
 本项目所有重要变更记录在此文件。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 思路。
 
-## [BETA0.0.8] — 2026-08-28（最新构建）
+## [未发布]
+
+### 修复
+- 服务端：视频中继 TCP 源端点映射污染 —— TCP 隧道来源不再写入客户端端点映射（占位端点
+  `0.0.0.0:0` 曾导致同频道多 TCP 源时重复下发）；中继目标改为按用户聚合，
+  TCP 会话优先 / UDP 端点回退，并支持**纯 TCP 接收者**（无 UDP 端点映射）接收视频
+
+### 测试
+- 新增 VideoRelay TCP 中继 6 项 GTest：重复下发、纯 TCP 接收、频道隔离、包头身份伪造、
+  缺失 sender_id 的 AAD 回填、UDP 回退；测试总数 459 → 465
+
+### 工具
+- `scripts/sync_proto_enums.py` 重写：修正过期的 C++ 头路径与已不存在的 `constexpr MSG_*` 匹配，
+  改为按 `enum class` 解析并映射 `MSG_` 命名；内部 `ResultCode` 与线上 proto 枚举有意解耦，不再误报
+
+### 文档
+- 新增 `LICENSE`（专有许可）；补齐 BETA0.0.5–0.0.8 变更记录；README/AGENTS 补充 iOS 端说明
+
+## [BETA0.0.8] — 2026-08-28
 
 ### 变更
 - 更新器：发布签名密钥再次轮换，新公钥入库、旧公钥移入 `LEGACY_PUBLIC_KEYS_HEX`（双公钥兼容历史清单）

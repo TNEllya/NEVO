@@ -120,6 +120,7 @@ add_executable(server_test
     server_tests/TestServerArgParsing.cpp
     server_tests/TestVoiceRelayIntegration.cpp
     server_tests/TestAudioRelaySecurity.cpp
+    server_tests/TestVideoRelayTcp.cpp
 )
 target_link_libraries(server_test
     PRIVATE

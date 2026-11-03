@@ -114,23 +114,27 @@ void VideoRelay::relayVideoPacket(const uint8_t* data, uint32_t size,
         return;
     }
 
-    UserId header_sender_id(header.sender_id());
-    ChannelId packet_channel(header.channel_id());
+    const UserId header_sender_id(header.sender_id());
+    const ChannelId packet_channel(header.channel_id());
+    const bool tcp_path = static_cast<bool>(known_sender_id);
 
     NEVO_LOG_INFO("video_relay", "RX pkt: sender_id={}, channel_id={}, frame_type={}, "
-                  "size={}, header_size={}, addr={}:{}",
+                  "size={}, header_size={}, tcp={}, addr={}:{}",
                   header_sender_id.value, packet_channel.value, header.frame_type(),
-                  size, header_size,
+                  size, header_size, tcp_path ? 1 : 0,
                   sender.address().to_string(), sender.port());
 
-    // ---- 发送者身份解析（fail-closed）：身份以映射表为准，不信任包头 ----
+    // ---- 发送者身份解析（fail-closed）：UDP 以端点映射为准，TCP 以已认证会话为准 ----
     bool sender_resolved = false;
     bool need_crypto_auth = false;
     UserId sender_id;
+    ChannelId sender_channel;
+
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (known_sender_id) {
-            // TCP 隧道路径：身份来自已认证会话，无需端点映射/解密认证
+
+        if (tcp_path) {
+            // TCP 隧道路径：身份来自已认证 TCP 会话，无需端点映射/解密认证
             sender_id = known_sender_id;
             if (header_sender_id && header_sender_id != sender_id) {
                 NEVO_LOG_WARN("video_relay", "RX pkt: header sender_id={} != authenticated user={}, dropping",
@@ -140,9 +144,42 @@ void VideoRelay::relayVideoPacket(const uint8_t* data, uint32_t size,
             }
             if (!header_sender_id) {
                 // 包头无 sender_id，用会话身份回填（供接收方识别）
-                sender_resolved = true;
                 header.set_sender_id(sender_id.value);
+                sender_resolved = true;
             }
+
+            sender_channel = packet_channel;
+            if (!sender_channel) {
+                auto it = client_map_.find(sender_id);
+                if (it != client_map_.end() && !it->second.empty()) {
+                    sender_channel = it->second.begin()->second.channel_id;
+                }
+            }
+            if (!sender_channel && channel_mgr_) {
+                if (Channel* ch = channel_mgr_->getUserChannel(sender_id)) {
+                    sender_channel = ch->id();
+                }
+            }
+            if (!sender_channel) {
+                NEVO_LOG_WARN("video_relay", "RX pkt (tcp): cannot determine channel for user={}, dropping",
+                              sender_id.value);
+                ++packets_dropped_;
+                return;
+            }
+
+            // ---- 频道成员校验（防跨频道视频注入） ----
+            if (channel_mgr_) {
+                Channel* channel = channel_mgr_->getChannel(sender_channel);
+                if (!channel || !channel->hasUser(sender_id)) {
+                    NEVO_LOG_WARN("video_relay", "RX pkt (tcp): user={} is not a member of channel={}, dropping",
+                                  sender_id.value, sender_channel.value);
+                    ++packets_dropped_;
+                    return;
+                }
+            }
+
+            // 注意：TCP 源的 sender 端点是占位值（0.0.0.0:0），不得写入
+            // client_map_/endpoint_to_user_，否则会污染端点表并导致重复下发。
         } else {
             auto mapped = findUserByEndpointLocked(sender);
             if (!mapped) {
@@ -167,54 +204,55 @@ void VideoRelay::relayVideoPacket(const uint8_t* data, uint32_t size,
                 }
                 if (!header_sender_id) {
                     // 包头无 sender_id，用映射身份回填（供接收方识别）
-                    sender_resolved = true;
                     header.set_sender_id(sender_id.value);
+                    sender_resolved = true;
                 }
             }
         }
     }
 
-    // --- 更新映射 + 收集 peers（认证路径延迟到解密成功后执行） ---
-    ChannelId sender_channel;
-    std::vector<boost::asio::ip::udp::endpoint> peers;
+    // --- 更新映射 + 收集 peers（UDP 未知端点认证路径延迟到解密成功后执行） ---
+    std::vector<VideoPeerTarget> peers;
     if (!need_crypto_auth) {
         std::lock_guard<std::mutex> lock(mutex_);
 
-        std::string sender_key = endpointKey(sender);
+        if (!tcp_path) {
+            std::string sender_key = endpointKey(sender);
 
-        auto& user_mappings = client_map_[sender_id];
-        auto mit = user_mappings.find(sender_key);
-        if (mit != user_mappings.end()) {
-            // 该端点已存在，更新频道信息
-            sender_channel = packet_channel ? packet_channel : mit->second.channel_id;
-            mit->second.channel_id = sender_channel;
-        } else {
-            // 端点已通过 addClientMapping 注册（前面 fail-closed 检查保证），此处兜底创建
-            sender_channel = packet_channel;
-            if (!sender_channel) {
-                ++packets_dropped_;
-                return;
+            auto& user_mappings = client_map_[sender_id];
+            auto mit = user_mappings.find(sender_key);
+            if (mit != user_mappings.end()) {
+                // 该端点已存在，更新频道信息
+                sender_channel = packet_channel ? packet_channel : mit->second.channel_id;
+                mit->second.channel_id = sender_channel;
+            } else {
+                // 端点已通过 addClientMapping 注册（前面 fail-closed 检查保证），此处兜底创建
+                sender_channel = packet_channel;
+                if (!sender_channel) {
+                    ++packets_dropped_;
+                    return;
+                }
+                VideoClientMapping mapping;
+                mapping.user_id = sender_id;
+                mapping.channel_id = sender_channel;
+                mapping.endpoint = sender;
+                user_mappings[sender_key] = mapping;
+                endpoint_to_user_[sender_key] = sender_id;
             }
-            VideoClientMapping mapping;
-            mapping.user_id = sender_id;
-            mapping.channel_id = sender_channel;
-            mapping.endpoint = sender;
-            user_mappings[sender_key] = mapping;
-            endpoint_to_user_[sender_key] = sender_id;
+
+            // ---- 频道成员校验（防跨频道视频注入） ----
+            if (channel_mgr_) {
+                Channel* channel = channel_mgr_->getChannel(sender_channel);
+                if (!channel || !channel->hasUser(sender_id)) {
+                    NEVO_LOG_WARN("video_relay", "RX pkt: user={} is not a member of channel={}, dropping",
+                                  sender_id.value, sender_channel.value);
+                    ++packets_dropped_;
+                    return;
+                }
+            }
         }
 
-        // ---- 频道成员校验（防跨频道视频注入） ----
-        if (channel_mgr_) {
-            Channel* channel = channel_mgr_->getChannel(sender_channel);
-            if (!channel || !channel->hasUser(sender_id)) {
-                NEVO_LOG_WARN("video_relay", "RX pkt: user={} is not a member of channel={}, dropping",
-                              sender_id.value, sender_channel.value);
-                ++packets_dropped_;
-                return;
-            }
-        }
-
-        peers = getChannelPeersLocked(sender_id, sender_channel, sender_key);
+        peers = getChannelPeersLocked(sender_id, sender_channel);
     }
 
     // --- Prepare AAD for decryption and re-encryption ---
@@ -349,7 +387,7 @@ void VideoRelay::relayVideoPacket(const uint8_t* data, uint32_t size,
                           sender_channel.value);
         }
 
-        peers = getChannelPeersLocked(sender_id, sender_channel, auth_sender_key);
+        peers = getChannelPeersLocked(sender_id, sender_channel);
 
         if (peers.empty()) {
             NEVO_LOG_INFO("video_relay", "No peers to forward to (empty peer list)");
@@ -357,23 +395,14 @@ void VideoRelay::relayVideoPacket(const uint8_t* data, uint32_t size,
         }
     }
 
-    // --- Forward: re-encrypt for each receiver with UPDATED header AAD ---
+    // --- Forward: re-encrypt per receiver, TCP first then UDP fallback ---
     int fwd_count = 0;
-    for (const auto& peer_endpoint : peers) {
-        auto receiver_id_opt = findUserByEndpoint(peer_endpoint);
-        if (!receiver_id_opt) {
-            NEVO_LOG_WARN("video_relay", "FWD SKIP: peer_endpoint not found in endpoint_to_user_ map: {}", 
-                          peer_endpoint.address().to_string() + ":" + std::to_string(peer_endpoint.port()));
-            continue;
-        }
-        UserId receiver_id = *receiver_id_opt;
-        // 不转发给发送者自身（UDP 上行按端点键排除，TCP 上行 dummy 端点
-        // 无法按端点排除，必须按用户 ID 排除，否则发送端收到自回声）
+    for (const auto& peer : peers) {
+        const UserId receiver_id = peer.user_id;
+        // 不转发给发送者自身（按用户 ID 排除，TCP/UDP 与同账号多设备场景均正确）
         if (receiver_id == sender_id) {
             continue;
         }
-
-        std::vector<uint8_t> packet_to_send;
 
         // 接收者加密上下文（shared_ptr 持有引用，防止并发销毁）
         std::shared_ptr<VoiceCrypto> receiver_crypto;
@@ -395,6 +424,7 @@ void VideoRelay::relayVideoPacket(const uint8_t* data, uint32_t size,
             continue;
         }
 
+        std::vector<uint8_t> packet_to_send;
         packet_to_send.reserve(2 + header_size + reencrypted.size());
         if (sender_resolved) {
             packet_to_send.insert(packet_to_send.end(), updated_header_bytes.data(),
@@ -405,13 +435,10 @@ void VideoRelay::relayVideoPacket(const uint8_t* data, uint32_t size,
         packet_to_send.insert(packet_to_send.end(), reencrypted.begin(), reencrypted.end());
 
         auto data_copy = std::make_shared<std::vector<uint8_t>>(std::move(packet_to_send));
-        auto target_str = peer_endpoint.address().to_string() + ":" + std::to_string(peer_endpoint.port());
-
-        NEVO_LOG_INFO("video_relay", "FWD to receiver_id={} at {}: pkt_size={}", 
-                       receiver_id.value, target_str, data_copy->size());
 
         // 优先通过接收者的 TCP 控制连接下发（外网/NAT/frp 场景 UDP 回程不可靠，
         // TCP 回程与登录同链路，已验证可靠）；回调返回 false 时回退 UDP。
+        // 该路径同时覆盖"纯 TCP 隧道接收者"（无 UDP 端点映射）的场景。
         if (tcp_sender_callback_) {
             bool sent = false;
             try {
@@ -426,20 +453,28 @@ void VideoRelay::relayVideoPacket(const uint8_t* data, uint32_t size,
             }
         }
 
-        if (!udp_socket_ || !io_ctx_) {
-            NEVO_LOG_WARN("video_relay", "FWD SKIP: no UDP channel for receiver_id={}", receiver_id.value);
+        if (!udp_socket_ || !io_ctx_ || peer.udp_endpoints.empty()) {
+            NEVO_LOG_WARN("video_relay", "FWD SKIP: no transport for receiver_id={}", receiver_id.value);
             continue;
         }
-        boost::asio::co_spawn(*io_ctx_,
-            [this, data_copy, peer_endpoint, target_str, receiver_id]() -> boost::asio::awaitable<void> {
-                auto ec = co_await udp_socket_->asyncSendTo(
-                    data_copy->data(), static_cast<uint32_t>(data_copy->size()), peer_endpoint);
-                if (ec) {
-                    NEVO_LOG_WARN("video_relay", "SEND FAILED to {}: ec={}", target_str, ec.message());
-                }
-            },
-            boost::asio::detached);
-        fwd_count++;
+
+        for (const auto& peer_endpoint : peer.udp_endpoints) {
+            auto target_str = peer_endpoint.address().to_string() +
+                              ":" + std::to_string(peer_endpoint.port());
+            NEVO_LOG_INFO("video_relay", "FWD to receiver_id={} at {}: pkt_size={}",
+                          receiver_id.value, target_str, data_copy->size());
+
+            boost::asio::co_spawn(*io_ctx_,
+                [this, data_copy, peer_endpoint, target_str, receiver_id]() -> boost::asio::awaitable<void> {
+                    auto ec = co_await udp_socket_->asyncSendTo(
+                        data_copy->data(), static_cast<uint32_t>(data_copy->size()), peer_endpoint);
+                    if (ec) {
+                        NEVO_LOG_WARN("video_relay", "SEND FAILED to {}: ec={}", target_str, ec.message());
+                    }
+                },
+                boost::asio::detached);
+            ++fwd_count;
+        }
     }
 
     packets_relayed_.fetch_add(fwd_count);
@@ -546,38 +581,49 @@ std::optional<UserId> VideoRelay::findUserByEndpointLocked(
     return std::nullopt;
 }
 
-std::vector<boost::asio::ip::udp::endpoint> VideoRelay::getChannelPeersLocked(
-    UserId sender_id, ChannelId channel_id,
-    const std::string& sender_endpoint_key) const {
-    std::vector<boost::asio::ip::udp::endpoint> peers;
+std::vector<VideoRelay::VideoPeerTarget> VideoRelay::getChannelPeersLocked(
+    UserId sender_id, ChannelId channel_id) const {
+    std::vector<VideoPeerTarget> peers;
 
+    // 先取频道成员（用户维度），再按用户聚合其 UDP 端点。
+    // 这样纯 TCP 隧道接收者（没有 UDP 端点映射）也会进入 peers，
+    // 由 TCP 下发回调处理，而不会被静默排除。
+    std::vector<UserId> members;
     if (channel_mgr_) {
         Channel* channel = channel_mgr_->getChannel(channel_id);
         if (!channel) {
             return peers;
         }
-        const auto& users = channel->users();
-        for (UserId uid : users) {
-            auto it = client_map_.find(uid);
-            if (it == client_map_.end()) {
-                continue;
-            }
-            // 遍历该用户的所有端点（支持同一账号多设备），排除发送者自身端点
-            for (const auto& [ep_key, mapping] : it->second) {
-                if (ep_key == sender_endpoint_key) continue;
-                peers.push_back(mapping.endpoint);
-            }
-        }
+        members = channel->users();
     } else {
         // 没有频道管理器，回退到映射表中的频道匹配
         for (const auto& [uid, mappings] : client_map_) {
             for (const auto& [ep_key, mapping] : mappings) {
-                if (ep_key == sender_endpoint_key) continue;
                 if (mapping.channel_id == channel_id) {
-                    peers.push_back(mapping.endpoint);
+                    members.push_back(uid);
+                    break;
                 }
             }
         }
+    }
+
+    for (UserId uid : members) {
+        if (uid == sender_id) {
+            continue;
+        }
+
+        VideoPeerTarget target;
+        target.user_id = uid;
+
+        // 收集该用户所有已注册的 UDP 端点（支持同一账号多设备）
+        auto it = client_map_.find(uid);
+        if (it != client_map_.end()) {
+            for (const auto& [ep_key, mapping] : it->second) {
+                target.udp_endpoints.push_back(mapping.endpoint);
+            }
+        }
+
+        peers.push_back(std::move(target));
     }
 
     return peers;
