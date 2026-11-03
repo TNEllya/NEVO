@@ -51,6 +51,9 @@ proto/          → Protobuf 协议定义（所有平台共享）
 
 ## 约束
 
+- **提交前运行 `python scripts/check_repo_integrity.py`**：新增源码文件必须入库，且 `.gitignore`
+  不得误伤源码目录（历史事故：未锚定的 `NEVO/` 在 Windows 大小写不敏感文件系统上匹配了
+  `src/**/include/nevo/`，导致 21 个必需源文件从未入库，克隆后无法构建）
 - `3rdparty/` 目录为第三方库（spdlog、miniaudio），**不可修改**
 - 协议变更流程：修改 `proto/*.proto` → 运行 `python scripts/sync_proto_enums.py` → 重新生成各平台代码
 - 桌面 GUI 客户端已下线，客户端仅保留 Electron（`webclient/`）；Electron 网关 `webclient/gateway.py` 复用

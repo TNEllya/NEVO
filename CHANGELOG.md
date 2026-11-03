@@ -17,6 +17,12 @@
 - `scripts/sync_proto_enums.py` 重写：修正过期的 C++ 头路径与已不存在的 `constexpr MSG_*` 匹配，
   改为按 `enum class` 解析并映射 `MSG_` 命名；内部 `ResultCode` 与线上 proto 枚举有意解耦，不再误报
 
+### 仓库
+- 修复 `.gitignore` 未锚定 `NEVO/` 在 Windows 上误伤 `src/**/include/nevo/` 的问题，
+  补回 21 个从未入库的必需源码文件（core video 头、VideoCallManager.h、ThemeManager.h、
+  16 个 Android Kotlin 文件），此前 clone 后无法构建
+- 新增 `scripts/check_repo_integrity.py`（未跟踪/被忽略源码 + C++ include 闭包检查）并接入 CI
+
 ### 文档
 - 新增 `LICENSE`（专有许可）；补齐 BETA0.0.5–0.0.8 变更记录；README/AGENTS 补充 iOS 端说明
 
