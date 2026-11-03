@@ -13,7 +13,10 @@ node_modules/
 dist/
 dist_client/
 dist_server_manager/
-NEVO/
+# Root-anchored: unanchored "NEVO/" also matched the C++ namespace directory
+# src/**/include/nevo/ on case-insensitive filesystems (Windows), silently
+# hiding new headers from git status.
+/NEVO/
 
 # Tool / temp directories
 .qoder/
