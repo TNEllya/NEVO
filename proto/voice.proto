@@ -11,7 +11,10 @@ message VoicePacketHeader {
     uint32 timestamp = 4;         // 采集时间戳 (ms)
     bool last_frame = 5;          // 是否为语音末尾帧
     uint32 fec_payload_size = 6;  // FEC 冗余数据大小（0=无FEC）
-    bytes nonce = 7;              // AES-GCM nonce（12字节），每包唯一
-    bytes auth_tag = 8;           // AES-GCM 认证标签（16字节）
+    // 注意：实际 AEAD 帧为 [nonce(24B)][ciphertext][auth_tag(16B)]，紧随本包头之后传输。
+    // 以下两个字段为历史兼容保留，发送端当前不填充，接收端不依赖；切勿据此
+    // 按 12 字节 AES-GCM nonce 实现（加密算法为 XChaCha20-Poly1305）。
+    bytes nonce = 7;              // 兼容保留：XChaCha20-Poly1305 nonce（24字节），随密文帧传输
+    bytes auth_tag = 8;           // 兼容保留：Poly1305 认证标签（16字节），随密文帧传输
     bool tcp_tunnel = 9;          // true=此包通过TCP隧道传输
 }
