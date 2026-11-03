@@ -33,7 +33,7 @@ NEVO 是一款跨平台实时语音/视频通信系统：C++20 服务端承载�
 ### 客户端体验
 - **自动更新**：基于 GitHub Release，签名清单校验、多源路由探测与断点续传、增量（delta）更新与回滚
 - 主题切换：浅色 / 深色 / 跟随系统
-- 跨平台：Windows（Electron Web 客户端 V3）、Android（Kotlin + Jetpack Compose）
+- 跨平台：Windows（Electron Web 客户端 V3）、Android（Kotlin + Jetpack Compose）、iOS（Swift，开发中）
 
 ## 🧱 技术栈
 
@@ -49,6 +49,7 @@ NEVO 是一款跨平台实时语音/视频通信系统：C++20 服务端承载�
 | 日志 | spdlog |
 | Web 客户端 | Electron + Python 网关（PyInstaller 打包） |
 | Android 客户端 | Kotlin + Jetpack Compose + JNI/C++ |
+| iOS 客户端 | Swift + SwiftUI + swift-sodium（开发中） |
 | 部署 | Docker / docker-compose，CI 自动发布镜像 |
 
 ## 📁 仓库结构
@@ -62,6 +63,7 @@ NEVO/
 │   └── client/     # C++ 客户端核心 + Electron 网关 Python 协议库（gui_python/）
 ├── webclient/      # Electron Web 客户端（V3）：electron/ + js/ + gateway.py
 ├── mobile/android/ # Kotlin Android 客户端（独立 Gradle 构建）
+├── mobile/ios/     # Swift iOS 客户端（开发中，尚未接入正式构建）
 ├── proto/          # Protobuf 协议定义（common / control / voice / video）
 ├── web/            # Web 管理面板（HTML/JS + Python 代理）
 ├── website/        # 项目官网静态页
@@ -142,4 +144,4 @@ cd build && ctest --output-on-failure -C Release
 
 ## 📄 许可证
 
-保留所有权利（All Rights Reserved）。
+保留所有权利（All Rights Reserved）。完整条款见 [LICENSE](LICENSE)。

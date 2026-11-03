@@ -15,6 +15,9 @@ cmake --build build --config Release
 cd build && ctest --output-on-failure -C Release
 ```
 
+> Windows + Visual Studio 生成器下，`cmake --build` 的并行构建偶发以退出码 1 结束且不输出错误
+> （MSBuild 节点调度问题）；遇到时改用串行：`cmake --build build --config Release --parallel 1`。
+
 ## 核心代码边界（高保护）
 
 以下路径为系统核心，变更需要额外谨慎，PR 需要代码所有者审查：
@@ -42,6 +45,7 @@ src/server/     → 服务端（依赖 core + network）
 src/client/     → C++ 客户端核心（依赖 core + network）+ Electron 网关 Python 协议库
 webclient/      → Electron Web 客户端（V3：electron/ + js/ + gateway.py）
 mobile/android/ → Kotlin Android 客户端（独立构建，Gradle）
+mobile/ios/     → Swift iOS 客户端（开发中，尚未接入正式构建；无 Xcode 工程）
 proto/          → Protobuf 协议定义（所有平台共享）
 ```
 
