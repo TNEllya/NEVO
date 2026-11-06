@@ -51,6 +51,8 @@ proto/          → Protobuf 协议定义（所有平台共享）
 
 ## 约束
 
+- **客户端改动流程**：修改 `webclient/electron/*.js` 后必须重新打包 app.asar
+  （`node scripts/pack_app_asar.js`），再替换客户端 `resources/app.asar`；禁止直接拷贝旧构建产物
 - **提交前运行 `python scripts/check_repo_integrity.py`**：新增源码文件必须入库，且 `.gitignore`
   不得误伤源码目录（历史事故：未锚定的 `NEVO/` 在 Windows 大小写不敏感文件系统上匹配了
   `src/**/include/nevo/`，导致 21 个必需源文件从未入库，克隆后无法构建）

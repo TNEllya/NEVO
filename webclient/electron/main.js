@@ -1,10 +1,64 @@
-const { app, BrowserWindow, ipcMain, session, desktopCapturer } = require('electron');
+const { app, BrowserWindow, ipcMain, session, desktopCapturer, dialog } = require('electron');
 const { spawn } = require('child_process');
 const path = require('path');
 const http = require('http');
 const net = require('net');
 const fs = require('fs');
+
+// ============================================================
+// 启动诊断日志
+// ------------------------------------------------------------
+// 客户端是 GUI 程序，Windows 下没有控制台；一旦在窗口创建前退出，
+// 用户只能看到“双击没反应”，无法定位原因。这里把启动各阶段写入
+// userData/startup.log（失败时回退到 TEMP），并在未捕获异常时弹框。
+// ============================================================
+const MAX_STARTUP_LOG_BYTES = 512 * 1024;
+
+function startupLogPaths() {
+  const paths = [];
+  try { paths.push(path.join(app.getPath('userData'), 'startup.log')); } catch (_) { /* app not ready */ }
+  paths.push(path.join(process.env.TEMP || process.env.TMP || '.', 'nevo-startup.log'));
+  return paths;
+}
+
+function startupLog(message) {
+  const line = `[${new Date().toISOString()}] [pid:${process.pid}] ${message}\n`;
+  try { process.stdout.write(line); } catch (_) { /* no console in GUI build */ }
+  for (const file of startupLogPaths()) {
+    try {
+      try {
+        if (fs.statSync(file).size > MAX_STARTUP_LOG_BYTES) {
+          fs.renameSync(file, file + '.old');
+        }
+      } catch (_) { /* first write or race */ }
+      fs.appendFileSync(file, line, 'utf-8');
+      return;
+    } catch (_) { /* try next candidate */ }
+  }
+}
+
+startupLog(
+  `main.js loaded (electron=${process.versions && process.versions.electron}, ` +
+  `packaged=${app.isPackaged}, exe=${process.execPath}, ` +
+  `args=${JSON.stringify(process.argv.slice(1))})`);
+
+process.on('uncaughtException', (err) => {
+  startupLog('UNCAUGHT EXCEPTION: ' + ((err && err.stack) || String(err)));
+  try {
+    if (app.isReady()) {
+      dialog.showErrorBox('NEVO 启动错误', String((err && (err.stack || err.message)) || err));
+    }
+  } catch (_) { /* dialog unavailable */ }
+  app.exit(1);
+});
+
+process.on('unhandledRejection', (reason) => {
+  startupLog('UNHANDLED REJECTION: ' +
+    ((reason && (reason.stack || reason.message)) || String(reason)));
+});
+
 const updater = require('./updater.js');
+startupLog('updater.js loaded');
 
 const GATEWAY_HOST = '127.0.0.1';
 const GATEWAY_PORT = 8088;
@@ -33,6 +87,7 @@ function splashFinish() { splashSend('splash:finish'); }
 
 function createSplash() {
   const htmlPath = path.join(SPLASH_DIR, 'splash.html');
+  startupLog(`createSplash: html=${htmlPath} exists=${fs.existsSync(htmlPath)}`);
   if (!fs.existsSync(htmlPath)) return; // splash 资源缺失时不阻塞启动
   splashWindow = new BrowserWindow({
     width: 550,
@@ -73,6 +128,7 @@ function showMainWindowAfterSplash() {
   if (splashWindow && !splashWindow.isDestroyed()) splashWindow.destroy();
   splashWindow = null;
   console.log('[NEVO] Splash gone, showing main window');
+  startupLog('showMainWindowAfterSplash: showing main window');
   mainWindow.show();
 }
 
@@ -144,6 +200,7 @@ function isPortInUse(port, host = '127.0.0.1') {
 function startGateway() {
   const exePath = getGatewayExePath();
   console.log(`[NEVO] Starting gateway: ${exePath}`);
+  startupLog(`starting gateway: ${exePath} (exists=${fs.existsSync(exePath)})`);
 
   gatewayProcess = spawn(exePath, [], {
     cwd: path.dirname(exePath),
@@ -164,8 +221,15 @@ function startGateway() {
     console.error(`[Gateway ERR] ${data.toString().trim()}`);
   });
 
-  gatewayProcess.on('exit', (code) => {
+  // spawn 失败（文件缺失/被杀软拦截/无执行权限）会触发 'error' 事件；
+  // 若未监听，Node 会抛未捕获异常，主进程在窗口创建前退出。
+  gatewayProcess.on('error', (err) => {
+    startupLog('gateway spawn error: ' + ((err && (err.stack || err.message)) || err));
+  });
+
+  gatewayProcess.on('exit', (code, signal) => {
     console.log(`[Gateway] Process exited with code ${code}`);
+    startupLog(`gateway exited code=${code} signal=${signal}`);
     if (!isQuitting) {
       // Gateway crashed unexpectedly
       if (mainWindow && !mainWindow.isDestroyed()) {
@@ -205,9 +269,11 @@ function killProcessTree(pid) {
 
 async function createWindow() {
   splashProgress(0.1);
+  startupLog('createWindow: start');
 
   // Check if gateway is already running (e.g. from a previous instance)
   const alreadyRunning = await isPortInUse(GATEWAY_PORT, GATEWAY_HOST);
+  startupLog(`createWindow: gateway port ${GATEWAY_PORT} in use=${alreadyRunning}`);
 
   if (!alreadyRunning) {
     startGateway();
@@ -217,11 +283,13 @@ async function createWindow() {
       await waitForGateway();
       splashIndeterminate(false);
       console.log('[NEVO] Gateway is ready!');
+      startupLog('createWindow: gateway ready');
       splashProgress(0.85);
     } catch (err) {
       splashIndeterminate(false);
       splashProgress(0.5);
       console.error('[NEVO] Failed to start gateway:', err.message);
+      startupLog('createWindow: gateway not ready: ' + ((err && err.message) || err));
     }
   } else {
     console.log('[NEVO] Gateway already running, connecting to it.');
@@ -250,6 +318,11 @@ async function createWindow() {
       preload: path.join(__dirname, 'preload.js'),
     },
   });
+  startupLog('createWindow: BrowserWindow created');
+
+  mainWindow.webContents.on('did-fail-load', (_e, code, desc, url) => {
+    startupLog(`renderer did-fail-load code=${code} desc=${desc} url=${url}`);
+  });
 
   // 启动时清除 Electron 缓存，避免旧版本 JS/CSS 被复用。
   // 注意：不清理 localstorage —— 其中保存用户设置（主题/服务器收藏/音量/自动检测开关），
@@ -262,12 +335,14 @@ async function createWindow() {
     console.error('[NEVO] Failed to clear cache:', e);
   }
 
+  startupLog('createWindow: loading ' + GATEWAY_URL);
   mainWindow.loadURL(GATEWAY_URL);
 
   // 主窗口首帧渲染完成：先播完 splash 收尾（补满→淡出→关窗），
   // 待 splash 窗口关闭后才显示主窗口——不重叠，杜绝“动画未播完页面先露出来”
   mainWindow.once('ready-to-show', () => {
     console.log('[NEVO] Main window ready-to-show, playing splash outro first');
+    startupLog('createWindow: ready-to-show');
     closeSplash();
     if (splashWindow && !splashWindow.isDestroyed()) {
       splashWindow.once('closed', showMainWindowAfterSplash);
@@ -281,6 +356,7 @@ async function createWindow() {
   setTimeout(() => {
     if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.isVisible()) {
       console.warn('[NEVO] ready-to-show timeout, force handover');
+      startupLog('createWindow: ready-to-show timeout, forcing window show');
       closeSplash();
       showMainWindowAfterSplash();
     }
@@ -324,15 +400,23 @@ async function createWindow() {
   });
 
   mainWindow.on('closed', () => {
+    startupLog('mainWindow closed');
     mainWindow = null;
   });
 }
 
 // Application version: packaged reads package.json buildVersion (changes with each
 // release/update), dev (unpackaged `electron .`) shows "dev".
-const APP_VERSION = app.isPackaged
-  ? (JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf-8')).buildVersion || '0.0.0')
-  : 'dev';
+let APP_VERSION = 'dev';
+if (app.isPackaged) {
+  try {
+    APP_VERSION = JSON.parse(
+      fs.readFileSync(path.join(__dirname, 'package.json'), 'utf-8')).buildVersion || '0.0.0';
+  } catch (e) {
+    startupLog('read buildVersion failed: ' + ((e && e.message) || e));
+    APP_VERSION = '0.0.0';
+  }
+}
 ipcMain.handle('app:version', () => APP_VERSION);
 
 // Custom title-bar controls
@@ -351,12 +435,65 @@ ipcMain.on('window-close', () => {
   if (mainWindow) mainWindow.close();
 });
 
-// Ensure only a single instance of the app is running
-const gotTheLock = app.requestSingleInstanceLock();
-if (!gotTheLock) {
-  app.quit();
-} else {
+// ============================================================
+// 单实例控制（含容错）
+// ------------------------------------------------------------
+// 旧逻辑在 requestSingleInstanceLock() 返回 false 时直接 app.quit()。
+// 部分安全软件 / 系统策略会让该调用误报失败，用户看到的就是
+// “双击完全没反应、任务管理器里也没有进程”。这里在 Windows 上再
+// 用 tasklist 探测一次真实进程：只有确实存在其他 NEVO 进程才退出。
+// ============================================================
+function listAppProcesses() {
+  if (process.platform !== 'win32') return [];
+  try {
+    const { execFileSync } = require('child_process');
+    // /V 额外给出 Status 与 Window Title：用于区分“正常运行的实例”和
+    // “无窗口僵尸进程”（崩溃/被拦截后残留，会一直占着单实例锁）。
+    const out = execFileSync('tasklist', ['/FO', 'CSV', '/V', '/NH'], {
+      encoding: 'utf8', windowsHide: true, timeout: 5000,
+    });
+    const exeName = path.basename(process.execPath).toLowerCase();
+    const rows = [];
+    for (const raw of out.split(/\r?\n/)) {
+      const line = raw.trim();
+      if (!line.startsWith('"')) continue;
+      // CSV: "Image","PID","Session Name","Session#","Mem Usage","Status","User Name","CPU Time","Window Title"
+      const cols = line.replace(/^"/, '').replace(/"$/, '').split('","');
+      if ((cols[0] || '').toLowerCase() !== exeName) continue;
+      const pid = parseInt(cols[1], 10);
+      if (!pid) continue;
+      rows.push({ pid, status: cols[5] || '', title: cols[cols.length - 1] || '' });
+    }
+    startupLog(`tasklist probe: ${rows.length} process(es) named ${exeName}`);
+    return rows;
+  } catch (e) {
+    startupLog('tasklist probe failed: ' + ((e && e.message) || e));
+    return null;
+  }
+}
+
+function killStaleInstances(pids) {
+  const { execFileSync } = require('child_process');
+  for (const pid of pids) {
+    try {
+      execFileSync('taskkill', ['/PID', String(pid), '/F', '/T'], {
+        windowsHide: true, timeout: 5000,
+      });
+      startupLog(`terminated stale windowless instance pid=${pid}`);
+    } catch (e) {
+      startupLog(`failed to terminate stale instance pid=${pid}: ` + ((e && e.message) || e));
+    }
+  }
+}
+
+let bootstrapped = false;
+
+function bootstrap() {
+  if (bootstrapped) return;
+  bootstrapped = true;
+
   app.on('second-instance', () => {
+    startupLog('second-instance event received');
     if (mainWindow) {
       if (mainWindow.isMinimized()) mainWindow.restore();
       mainWindow.focus();
@@ -364,11 +501,29 @@ if (!gotTheLock) {
   });
 
   app.whenReady().then(() => {
-    createSplash();
-    createWindow();
+    startupLog('app ready');
+    try {
+      createSplash();
+    } catch (e) {
+      startupLog('createSplash failed: ' + ((e && e.stack) || e));
+    }
+    Promise.resolve()
+      .then(createWindow)
+      .catch((e) => {
+        startupLog('createWindow failed: ' + ((e && e.stack) || e));
+        try {
+          if (app.isReady()) {
+            dialog.showErrorBox('NEVO 启动失败',
+              String((e && (e.stack || e.message)) || e));
+          }
+        } catch (_) { /* dialog unavailable */ }
+      });
+  }).catch((e) => {
+    startupLog('whenReady failed: ' + ((e && e.stack) || e));
   });
 
   app.on('window-all-closed', () => {
+    startupLog('window-all-closed');
     if (process.platform !== 'darwin') {
       app.quit();
     }
@@ -380,14 +535,59 @@ if (!gotTheLock) {
     }
   });
 
+  app.on('render-process-gone', (_event, _webContents, details) => {
+    startupLog('render-process-gone: ' + JSON.stringify(details || {}));
+  });
+
+  app.on('child-process-gone', (_event, details) => {
+    startupLog('child-process-gone: ' + JSON.stringify(details || {}));
+  });
+
   app.on('before-quit', () => {
+    startupLog('before-quit');
     isQuitting = true;
     stopGateway();
   });
 
-  process.on('exit', () => {
+  process.on('exit', (code) => {
+    startupLog('process exit code=' + code);
     stopGateway();
   });
+}
+
+const gotTheLock = app.requestSingleInstanceLock();
+startupLog('single-instance lock: ' + gotTheLock);
+
+if (gotTheLock) {
+  bootstrap();
+} else {
+  const processes = listAppProcesses();
+  const others = (processes || []).filter((p) => p.pid !== process.pid);
+
+  if (processes === null || others.length === 0) {
+    startupLog('lock reported occupied but no other NEVO process found; continuing startup');
+    bootstrap();
+  } else {
+    const windowed = others.filter((p) => (p.title || '').trim().length > 0);
+    if (windowed.length > 0) {
+      // 确有可见实例：正常单实例行为（由该实例的 second-instance 处理聚焦）
+      startupLog(`another NEVO instance is running (pids=${windowed.map((p) => p.pid).join(',')}); exiting this instance`);
+      app.quit();
+    } else {
+      // 只有无窗口的 NEVO 进程：典型是崩溃/被拦截后残留的僵尸进程，
+      // 它会一直占着单实例锁，导致之后每次双击都静默退出。
+      startupLog(`found ${others.length} windowless NEVO process(es) holding the lock; treating as stale`);
+      setTimeout(() => {
+        const again = (listAppProcesses() || []).filter((p) => p.pid !== process.pid);
+        const stillWindowless = again.filter((p) => !(p.title || '').trim());
+        if (stillWindowless.length > 0) {
+          killStaleInstances(stillWindowless.map((p) => p.pid));
+        }
+        startupLog('starting despite stale instance(s)');
+        bootstrap();
+      }, 3000);
+    }
+  }
 }
 
 // ============================================================

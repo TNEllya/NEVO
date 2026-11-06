@@ -8,6 +8,9 @@
 - 服务端：视频中继 TCP 源端点映射污染 —— TCP 隧道来源不再写入客户端端点映射（占位端点
   `0.0.0.0:0` 曾导致同频道多 TCP 源时重复下发）；中继目标改为按用户聚合，
   TCP 会话优先 / UDP 端点回退，并支持**纯 TCP 接收者**（无 UDP 端点映射）接收视频
+- 客户端（Electron）：双击后完全无反应 / 无进程的启动失败修复 ——
+  单实例锁误报时不再直接静默退出；自动识别并处理占用锁的无窗口僵尸实例；
+  新增 `startup.log` 启动阶段日志与未捕获异常弹框；网关 `spawn` 失败不再抛未捕获异常
 
 ### 测试
 - 新增 VideoRelay TCP 中继 6 项 GTest：重复下发、纯 TCP 接收、频道隔离、包头身份伪造、
@@ -22,6 +25,7 @@
   补回 21 个从未入库的必需源码文件（core video 头、VideoCallManager.h、ThemeManager.h、
   16 个 Android Kotlin 文件），此前 clone 后无法构建
 - 新增 `scripts/check_repo_integrity.py`（未跟踪/被忽略源码 + C++ include 闭包检查）并接入 CI
+- 新增 `scripts/pack_app_asar.js`：修改 `webclient/electron` 后重新打包 app.asar（可复现，哈希稳定）
 
 ### 文档
 - 新增 `LICENSE`（专有许可）；补齐 BETA0.0.5–0.0.8 变更记录；README/AGENTS 补充 iOS 端说明
