@@ -17,8 +17,22 @@ const MAX_STARTUP_LOG_BYTES = 512 * 1024;
 function startupLogPaths() {
   const paths = [];
   try { paths.push(path.join(app.getPath('userData'), 'startup.log')); } catch (_) { /* app not ready */ }
+  // 客户端目录通常可写（甚至在受限沙箱中也在工作区内），便于用户直接取日志
+  try { paths.push(path.join(path.dirname(process.execPath), 'startup.log')); } catch (_) { /* ignore */ }
   paths.push(path.join(process.env.TEMP || process.env.TMP || '.', 'nevo-startup.log'));
   return paths;
+}
+
+// Pick the first writable log path for auxiliary logs (e.g. gateway.log).
+function pickWritableLogPath(fileName) {
+  const candidates = [];
+  try { candidates.push(path.join(app.getPath('userData'), fileName)); } catch (_) { /* ignore */ }
+  try { candidates.push(path.join(path.dirname(process.execPath), fileName)); } catch (_) { /* ignore */ }
+  candidates.push(path.join(process.env.TEMP || process.env.TMP || '.', fileName));
+  for (const file of candidates) {
+    try { fs.appendFileSync(file, ''); return file; } catch (_) { /* try next */ }
+  }
+  return null;
 }
 
 function startupLog(message) {
@@ -67,6 +81,9 @@ const GATEWAY_URL = `http://${GATEWAY_HOST}:${GATEWAY_PORT}`;
 let mainWindow = null;
 let gatewayProcess = null;
 let isQuitting = false;
+let gatewayFailurePromise = null;
+let gatewayFailureReject = null;
+let gatewayLogPath = null;
 
 // ============================================================
 // 启动动画（splash）：550×330 透明无边框窗口，应用就绪后最先显示。
@@ -202,49 +219,104 @@ function startGateway() {
   console.log(`[NEVO] Starting gateway: ${exePath}`);
   startupLog(`starting gateway: ${exePath} (exists=${fs.existsSync(exePath)})`);
 
+  gatewayLogPath = pickWritableLogPath('gateway.log');
+  startupLog(`gateway log: ${gatewayLogPath}`);
+
+  gatewayFailurePromise = new Promise((_, reject) => { gatewayFailureReject = reject; });
+  gatewayFailurePromise.catch(() => { /* raced elsewhere; avoid unhandled rejection */ });
+
+  const env = {
+    ...process.env,
+    NEVO_WEB_HOST: GATEWAY_HOST,
+    NEVO_WEB_PORT: String(GATEWAY_PORT),
+  };
+
   try {
-    gatewayProcess = spawn(exePath, [], {
-      cwd: path.dirname(exePath),
-      env: {
-        ...process.env,
-        NEVO_WEB_HOST: GATEWAY_HOST,
-        NEVO_WEB_PORT: String(GATEWAY_PORT),
-      },
-      windowsHide: false,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
+    if (process.platform === 'win32' && gatewayLogPath) {
+      // 不使用 pipe stdio：受限/沙箱环境下创建管道会被拒绝（spawn EPERM），
+      // 由 cmd 负责把输出重定向到文件（无管道），网关即可正常启动且日志可查。
+      const cmdLine = `""${exePath}" >> "${gatewayLogPath}" 2>&1"`;
+      gatewayProcess = spawn('cmd.exe', ['/d', '/s', '/c', cmdLine], {
+        cwd: path.dirname(exePath),
+        env,
+        windowsHide: true,
+        stdio: 'ignore',
+        windowsVerbatimArguments: true,
+      });
+    } else {
+      gatewayProcess = spawn(exePath, [], {
+        cwd: path.dirname(exePath),
+        env,
+        windowsHide: false,
+        stdio: ['ignore', 'ignore', 'ignore'],
+      });
+    }
   } catch (err) {
     // Some sandboxed / hardened environments reject child process creation
     // (spawn EPERM). A missing gateway must not prevent the window from opening.
     startupLog('gateway spawn threw: ' + ((err && (err.stack || err.message)) || err));
+    if (gatewayFailureReject) {
+      gatewayFailureReject(new Error('gateway spawn failed: ' + (err && err.message)));
+    }
     gatewayProcess = null;
     return;
   }
-
-  gatewayProcess.stdout.on('data', (data) => {
-    console.log(`[Gateway] ${data.toString().trim()}`);
-  });
-
-  gatewayProcess.stderr.on('data', (data) => {
-    console.error(`[Gateway ERR] ${data.toString().trim()}`);
-  });
 
   // spawn 失败（文件缺失/被杀软拦截/无执行权限）会触发 'error' 事件；
   // 若未监听，Node 会抛未捕获异常，主进程在窗口创建前退出。
   gatewayProcess.on('error', (err) => {
     startupLog('gateway spawn error: ' + ((err && (err.stack || err.message)) || err));
+    if (gatewayFailureReject) {
+      gatewayFailureReject(new Error('gateway spawn error: ' + (err && err.message)));
+    }
   });
 
   gatewayProcess.on('exit', (code, signal) => {
     console.log(`[Gateway] Process exited with code ${code}`);
     startupLog(`gateway exited code=${code} signal=${signal}`);
     if (!isQuitting) {
-      // Gateway crashed unexpectedly
+      // 网关提前退出：让等待方立即失败（不再空转 30 秒），并展示可操作错误页
+      if (gatewayFailureReject) {
+        gatewayFailureReject(new Error(`gateway exited code=${code} signal=${signal}`));
+      }
       if (mainWindow && !mainWindow.isDestroyed()) {
-        mainWindow.loadURL(`data:text/html,<h1 style="font-family:sans-serif;color:#333;padding:40px;">Gateway process stopped (code ${code}). Please restart the app.</h1>`);
+        showGatewayErrorPage(`网关进程已退出（code=${code}, signal=${signal}）`);
       }
     }
   });
+}
+
+// 用错误页替换主界面：明确告知失败原因与排查方式，避免无限“加载中”。
+function showGatewayErrorPage(reason) {
+  const esc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;');
+  const logs = [
+    gatewayLogPath ? `gateway.log: ${gatewayLogPath}` : '',
+    'startup.log: %APPDATA%\\nevo-web-client\\startup.log 或客户端目录下 startup.log',
+  ].filter(Boolean).map((l) => `<li>${esc(l)}</li>`).join('');
+  const html = `<html><head><meta charset="utf-8"><style>
+    body{font-family:"Microsoft YaHei",sans-serif;background:#0F0D0A;color:#e8e4de;padding:48px;line-height:1.7}
+    h1{font-size:22px;margin-bottom:16px;color:#ff9f6b}
+    code{background:#1e1a15;padding:2px 6px;border-radius:4px}
+    li{margin:4px 0}
+  </style></head><body>
+    <h1>NEVO 本地网关启动失败</h1>
+    <p>${esc(reason)}</p>
+    <p>本地界面由 Python 网关提供，网关未启动时无法进入应用页面。常见原因：</p>
+    <ol>
+      <li>当前运行环境受限（AI/终端沙箱）：请直接在 Windows 资源管理器中双击 <code>NEVO.exe</code>；</li>
+      <li>安全软件覆盖层拦截（360 主动防御、游戏加加、EA/BattlEye 等）：请退出其覆盖层/注入功能，或将客户端目录加入信任；</li>
+      <li>网关端口 8088 被占用或网关文件缺失。</li>
+    </ol>
+    <p>日志：</p><ul>${logs}</ul>
+    <p>关闭本窗口后重新启动客户端即可重试。</p>
+  </body></html>`;
+  try {
+    mainWindow.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(html));
+  } catch (e) {
+    startupLog('showGatewayErrorPage failed: ' + ((e && e.message) || e));
+  }
+  closeSplash();
+  showMainWindowAfterSplash();
 }
 
 function stopGateway() {
@@ -283,6 +355,8 @@ async function createWindow() {
   const alreadyRunning = await isPortInUse(GATEWAY_PORT, GATEWAY_HOST);
   startupLog(`createWindow: gateway port ${GATEWAY_PORT} in use=${alreadyRunning}`);
 
+  let gatewayStartError = null;
+
   if (!alreadyRunning) {
     try {
       startGateway();
@@ -292,7 +366,10 @@ async function createWindow() {
     try {
       console.log('[NEVO] Waiting for gateway to be ready...');
       splashIndeterminate(true); // 网关冷启动时长不可量化 → 往返扫动
-      await waitForGateway();
+      // 网关提前崩溃时立刻失败（不再空转 30 秒，避免启动画面无限循环）
+      const waiters = [waitForGateway()];
+      if (gatewayFailurePromise) waiters.push(gatewayFailurePromise);
+      await Promise.race(waiters);
       splashIndeterminate(false);
       console.log('[NEVO] Gateway is ready!');
       startupLog('createWindow: gateway ready');
@@ -300,6 +377,7 @@ async function createWindow() {
     } catch (err) {
       splashIndeterminate(false);
       splashProgress(0.5);
+      gatewayStartError = err;
       console.error('[NEVO] Failed to start gateway:', err.message);
       startupLog('createWindow: gateway not ready: ' + ((err && err.message) || err));
     }
@@ -347,8 +425,14 @@ async function createWindow() {
     console.error('[NEVO] Failed to clear cache:', e);
   }
 
-  startupLog('createWindow: loading ' + GATEWAY_URL);
-  mainWindow.loadURL(GATEWAY_URL);
+  if (gatewayStartError) {
+    // 立即展示可操作的错误页并收起启动画面，而不是一直停留在加载动画
+    startupLog('createWindow: showing gateway error page: ' + gatewayStartError.message);
+    showGatewayErrorPage(`本地网关未能启动：${gatewayStartError.message}`);
+  } else {
+    startupLog('createWindow: loading ' + GATEWAY_URL);
+    mainWindow.loadURL(GATEWAY_URL);
+  }
 
   // 主窗口首帧渲染完成：先播完 splash 收尾（补满→淡出→关窗），
   // 待 splash 窗口关闭后才显示主窗口——不重叠，杜绝“动画未播完页面先露出来”
