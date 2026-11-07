@@ -55,6 +55,11 @@ startupLog(
   `main.js loaded (electron=${process.versions && process.versions.electron}, ` +
   `packaged=${app.isPackaged}, exe=${process.execPath}, ` +
   `args=${JSON.stringify(process.argv.slice(1))})`);
+try {
+  startupLog(`paths: userData=${app.getPath('userData')} temp=${process.env.TEMP || ''}`);
+} catch (e) {
+  startupLog('paths unavailable: ' + ((e && e.message) || e));
+}
 
 process.on('uncaughtException', (err) => {
   startupLog('UNCAUGHT EXCEPTION: ' + ((err && err.stack) || String(err)));
@@ -413,16 +418,44 @@ async function createWindow() {
   mainWindow.webContents.on('did-fail-load', (_e, code, desc, url) => {
     startupLog(`renderer did-fail-load code=${code} desc=${desc} url=${url}`);
   });
+  mainWindow.webContents.on('did-finish-load', () => {
+    startupLog('renderer did-finish-load');
+  });
+  mainWindow.webContents.on('preload-error', (_e, preloadPath, error) => {
+    startupLog(`renderer preload-error path=${preloadPath} error=${error}`);
+  });
+  mainWindow.webContents.on('console-message', (_e, level, message, line, sourceId) => {
+    startupLog(`renderer console[${level}] ${sourceId}:${line} ${message}`);
+  });
 
   // 启动时清除 Electron 缓存，避免旧版本 JS/CSS 被复用。
   // 注意：不清理 localstorage —— 其中保存用户设置（主题/服务器收藏/音量/自动检测开关），
   // 清理会导致每次重启后用户设置丢失（T-06 修复）。
+  // 注意 2：clearCache() / clearStorageData() 在部分环境下可能永不 resolve
+  //（Electron 38 + Windows 11 25H2/安全软件），绝不能阻塞窗口加载。
+  // 这里加 3 秒超时，超时/失败都继续加载页面。
   try {
-    await session.defaultSession.clearCache();
-    await session.defaultSession.clearStorageData({ storages: ['appcache', 'cookies', 'filesystem', 'indexdb', 'shadercache', 'websql', 'serviceworkers'] });
-    console.log('[NEVO] Renderer cache cleared');
+    const cacheCleanup = Promise.all([
+      session.defaultSession.clearCache().catch((e) => {
+        startupLog('clearCache rejected: ' + ((e && e.message) || e));
+      }),
+      session.defaultSession.clearStorageData({
+        storages: ['appcache', 'cookies', 'filesystem', 'indexdb', 'shadercache', 'websql', 'serviceworkers'],
+      }).catch((e) => {
+        startupLog('clearStorageData rejected: ' + ((e && e.message) || e));
+      }),
+    ]);
+    await Promise.race([
+      cacheCleanup,
+      new Promise((resolve) => setTimeout(() => {
+        startupLog('cache cleanup timed out (3s); continuing startup');
+        resolve();
+      }, 3000)),
+    ]);
+    console.log('[NEVO] Renderer cache cleanup done or timed out');
   } catch (e) {
     console.error('[NEVO] Failed to clear cache:', e);
+    startupLog('cache cleanup failed: ' + ((e && e.message) || e));
   }
 
   if (gatewayStartError) {
@@ -534,52 +567,27 @@ ipcMain.on('window-close', () => {
 // ============================================================
 // 单实例控制（含容错）
 // ------------------------------------------------------------
-// 旧逻辑在 requestSingleInstanceLock() 返回 false 时直接 app.quit()。
-// 部分安全软件 / 系统策略会让该调用误报失败，用户看到的就是
-// “双击完全没反应、任务管理器里也没有进程”。这里在 Windows 上再
-// 用 tasklist 探测一次真实进程：只有确实存在其他 NEVO 进程才退出。
+// requestSingleInstanceLock() 返回 false 时不能直接退出：安全软件误报、
+// 崩溃残留的僵尸进程、或上一实例已异常退出都可能让它误判，用户看到的
+// 就是“双击没反应”。这里改用**本地网关端口**判断是否真有实例在运行：
+//   - 8088 有服务响应 → 视为已有实例，退出（正常单实例行为）；
+//   - 8088 无服务     → 视为锁误报/残留锁，继续启动。
+// 不依赖 tasklist 窗口标题（中文系统下窗口标题列为本地化占位符，且
+// 无窗口时也可能非空，无法可靠判断）。
 // ============================================================
-function listAppProcesses() {
-  if (process.platform !== 'win32') return [];
-  try {
-    const { execFileSync } = require('child_process');
-    // /V 额外给出 Status 与 Window Title：用于区分“正常运行的实例”和
-    // “无窗口僵尸进程”（崩溃/被拦截后残留，会一直占着单实例锁）。
-    const out = execFileSync('tasklist', ['/FO', 'CSV', '/V', '/NH'], {
-      encoding: 'utf8', windowsHide: true, timeout: 5000,
-    });
-    const exeName = path.basename(process.execPath).toLowerCase();
-    const rows = [];
-    for (const raw of out.split(/\r?\n/)) {
-      const line = raw.trim();
-      if (!line.startsWith('"')) continue;
-      // CSV: "Image","PID","Session Name","Session#","Mem Usage","Status","User Name","CPU Time","Window Title"
-      const cols = line.replace(/^"/, '').replace(/"$/, '').split('","');
-      if ((cols[0] || '').toLowerCase() !== exeName) continue;
-      const pid = parseInt(cols[1], 10);
-      if (!pid) continue;
-      rows.push({ pid, status: cols[5] || '', title: cols[cols.length - 1] || '' });
+function startAfterLockCheck() {
+  isPortInUse(GATEWAY_PORT, GATEWAY_HOST).then((inUse) => {
+    if (inUse) {
+      startupLog('lock not acquired and gateway port is in use; assuming another instance, exiting');
+      app.quit();
+    } else {
+      startupLog('lock not acquired but gateway is not running; continuing startup');
+      bootstrap();
     }
-    startupLog(`tasklist probe: ${rows.length} process(es) named ${exeName}`);
-    return rows;
-  } catch (e) {
-    startupLog('tasklist probe failed: ' + ((e && e.message) || e));
-    return null;
-  }
-}
-
-function killStaleInstances(pids) {
-  const { execFileSync } = require('child_process');
-  for (const pid of pids) {
-    try {
-      execFileSync('taskkill', ['/PID', String(pid), '/F', '/T'], {
-        windowsHide: true, timeout: 5000,
-      });
-      startupLog(`terminated stale windowless instance pid=${pid}`);
-    } catch (e) {
-      startupLog(`failed to terminate stale instance pid=${pid}: ` + ((e && e.message) || e));
-    }
-  }
+  }).catch((e) => {
+    startupLog('lock-check probe failed: ' + ((e && e.message) || e) + '; continuing startup');
+    bootstrap();
+  });
 }
 
 let bootstrapped = false;
@@ -603,6 +611,15 @@ function bootstrap() {
     } catch (e) {
       startupLog('createSplash failed: ' + ((e && e.stack) || e));
     }
+    // 启动看门狗：无论内部哪一步卡住，30 秒后都要收起启动画面显示主窗口，
+    // 避免用户看到启动动画无限循环。
+    setTimeout(() => {
+      if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.isVisible()) {
+        startupLog('splash watchdog: main window still hidden after 30s; forcing handover');
+        try { closeSplash(); } catch (_) { /* ignore */ }
+        showMainWindowAfterSplash();
+      }
+    }, 30000);
     Promise.resolve()
       .then(createWindow)
       .catch((e) => {
@@ -657,33 +674,7 @@ startupLog('single-instance lock: ' + gotTheLock);
 if (gotTheLock) {
   bootstrap();
 } else {
-  const processes = listAppProcesses();
-  const others = (processes || []).filter((p) => p.pid !== process.pid);
-
-  if (processes === null || others.length === 0) {
-    startupLog('lock reported occupied but no other NEVO process found; continuing startup');
-    bootstrap();
-  } else {
-    const windowed = others.filter((p) => (p.title || '').trim().length > 0);
-    if (windowed.length > 0) {
-      // 确有可见实例：正常单实例行为（由该实例的 second-instance 处理聚焦）
-      startupLog(`another NEVO instance is running (pids=${windowed.map((p) => p.pid).join(',')}); exiting this instance`);
-      app.quit();
-    } else {
-      // 只有无窗口的 NEVO 进程：典型是崩溃/被拦截后残留的僵尸进程，
-      // 它会一直占着单实例锁，导致之后每次双击都静默退出。
-      startupLog(`found ${others.length} windowless NEVO process(es) holding the lock; treating as stale`);
-      setTimeout(() => {
-        const again = (listAppProcesses() || []).filter((p) => p.pid !== process.pid);
-        const stillWindowless = again.filter((p) => !(p.title || '').trim());
-        if (stillWindowless.length > 0) {
-          killStaleInstances(stillWindowless.map((p) => p.pid));
-        }
-        startupLog('starting despite stale instance(s)');
-        bootstrap();
-      }, 3000);
-    }
-  }
+  startAfterLockCheck();
 }
 
 // ============================================================
