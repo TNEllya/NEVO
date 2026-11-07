@@ -11,6 +11,11 @@
 - 客户端（Electron）：双击后完全无反应 / 无进程的启动失败修复 ——
   单实例锁误报时不再直接静默退出；自动识别并处理占用锁的无窗口僵尸实例；
   新增 `startup.log` 启动阶段日志与未捕获异常弹框；网关 `spawn` 失败不再抛未捕获异常
+- 客户端启动崩溃（`0x80000003`，Chromium 在加载应用代码前终止）：
+  新增 `NEVO.exe` 启动器，默认参数启动失败时自动依次回退到
+  `--no-sandbox` / `--disable-gpu` 等组合，并清理 `ELECTRON_RUN_AS_NODE`、
+  `CHROME_CRASHPAD_PIPE_NAME` 等干扰变量；每次尝试写入 `launch.log`。
+  打包运行时由 Electron 33.4.11 升级到 38.8.6
 
 ### 测试
 - 新增 VideoRelay TCP 中继 6 项 GTest：重复下发、纯 TCP 接收、频道隔离、包头身份伪造、

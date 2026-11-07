@@ -52,7 +52,11 @@ proto/          → Protobuf 协议定义（所有平台共享）
 ## 约束
 
 - **客户端改动流程**：修改 `webclient/electron/*.js` 后必须重新打包 app.asar
-  （`node scripts/pack_app_asar.js`），再替换客户端 `resources/app.asar`；禁止直接拷贝旧构建产物
+  （`node scripts/pack_app_asar.js`），再替换客户端 `resources/app.asar`；禁止直接拷贝旧构建产物。
+  便携客户端目录结构：`NEVO.exe` = 启动器（`webclient/launcher/NevoLauncher.cs`，
+  构建脚本 `scripts/build_client_launcher.ps1`，默认启动失败时自动回退 `--no-sandbox` 等参数）+
+  `NEVO-runtime.exe` = Electron 38.8.6 运行时（原 Electron 33.4.11 在部分安全软件/新系统上
+  会在 Chromium 初始化阶段以 0x80000003 崩溃）
 - **提交前运行 `python scripts/check_repo_integrity.py`**：新增源码文件必须入库，且 `.gitignore`
   不得误伤源码目录（历史事故：未锚定的 `NEVO/` 在 Windows 大小写不敏感文件系统上匹配了
   `src/**/include/nevo/`，导致 21 个必需源文件从未入库，克隆后无法构建）

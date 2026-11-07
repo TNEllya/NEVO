@@ -202,16 +202,24 @@ function startGateway() {
   console.log(`[NEVO] Starting gateway: ${exePath}`);
   startupLog(`starting gateway: ${exePath} (exists=${fs.existsSync(exePath)})`);
 
-  gatewayProcess = spawn(exePath, [], {
-    cwd: path.dirname(exePath),
-    env: {
-      ...process.env,
-      NEVO_WEB_HOST: GATEWAY_HOST,
-      NEVO_WEB_PORT: String(GATEWAY_PORT),
-    },
-    windowsHide: false,
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
+  try {
+    gatewayProcess = spawn(exePath, [], {
+      cwd: path.dirname(exePath),
+      env: {
+        ...process.env,
+        NEVO_WEB_HOST: GATEWAY_HOST,
+        NEVO_WEB_PORT: String(GATEWAY_PORT),
+      },
+      windowsHide: false,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+  } catch (err) {
+    // Some sandboxed / hardened environments reject child process creation
+    // (spawn EPERM). A missing gateway must not prevent the window from opening.
+    startupLog('gateway spawn threw: ' + ((err && (err.stack || err.message)) || err));
+    gatewayProcess = null;
+    return;
+  }
 
   gatewayProcess.stdout.on('data', (data) => {
     console.log(`[Gateway] ${data.toString().trim()}`);
@@ -276,7 +284,11 @@ async function createWindow() {
   startupLog(`createWindow: gateway port ${GATEWAY_PORT} in use=${alreadyRunning}`);
 
   if (!alreadyRunning) {
-    startGateway();
+    try {
+      startGateway();
+    } catch (err) {
+      startupLog('startGateway failed: ' + ((err && (err.stack || err.message)) || err));
+    }
     try {
       console.log('[NEVO] Waiting for gateway to be ready...');
       splashIndeterminate(true); // 网关冷启动时长不可量化 → 往返扫动
