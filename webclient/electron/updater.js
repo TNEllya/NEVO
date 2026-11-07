@@ -1002,6 +1002,12 @@ class UpdateEngine {
     // 文件操作不再写入 .cmd，避免批处理特殊字符注入。
     const pid = process.pid;
     const appExe = process.execPath;
+    // apply_update.js must be executed by the Electron runtime (node mode). The
+    // final "restart app" step should go through the launcher (NEVO.exe) when it
+    // exists, so sandbox/GPU fallback flags are applied again after an update.
+    const launcherExe = path.join(path.dirname(appExe), 'NEVO.exe');
+    const restartExe = (path.basename(appExe).toLowerCase() === 'nevo-runtime.exe' &&
+      fs.existsSync(launcherExe)) ? launcherExe : appExe;
     const applyJsPath = getApplyJsPath();
     const cmdPath = path.join(updateDir, 'apply_update.cmd');
     const backupDir = path.join(updateDir, 'backup');
@@ -1012,7 +1018,7 @@ class UpdateEngine {
       files: entries,
     };
     fs.writeFileSync(path.join(updateDir, 'apply_manifest.json'), JSON.stringify(plan, null, 2), 'utf-8');
-    const cmd = buildApplyCmd(pid, appExe, applyJsPath);
+    const cmd = buildApplyCmd(pid, appExe, applyJsPath, restartExe);
     fs.writeFileSync(cmdPath, cmd, { encoding: 'utf-8' });
     this._stagedCmd = cmdPath;
     this._log('apply_ready', { mode: 'delta', file_count: entries.length });
@@ -1197,7 +1203,7 @@ function extractZip(zipPath, outDir) {
  *   3) 重启应用。
  * appExe/applyJsPath 为本地固定路径（% 转义为 %%），不含任何网络内容。
  */
-function buildApplyCmd(pid, appExe, applyJsPath) {
+function buildApplyCmd(pid, appExe, applyJsPath, restartExe) {
   const pidStr = String(parseInt(pid, 10) || 0);
   const esc = (s) => String(s).replace(/\//g, '\\').replace(/%/g, '%%');
   const lines = ['@echo off', 'chcp 65001 >nul', 'setlocal enabledelayedexpansion', ''];
@@ -1213,8 +1219,8 @@ function buildApplyCmd(pid, appExe, applyJsPath) {
   lines.push('rem apply files: run apply_update.js in node mode (fixed path, no dynamic args)');
   lines.push('set "ELECTRON_RUN_AS_NODE=1"');
   lines.push(`"${esc(appExe)}" "${esc(applyJsPath)}" "%~dp0"`);
-  lines.push('rem restart app');
-  lines.push(`start "" "${esc(appExe)}"`);
+  lines.push('rem restart app (prefer launcher so fallback flags are re-applied)');
+  lines.push(`start "" "${esc(restartExe || appExe)}"`);
   return lines.join('\r\n');
 }
 

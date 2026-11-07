@@ -16,6 +16,8 @@
   `--no-sandbox` / `--disable-gpu` 等组合，并清理 `ELECTRON_RUN_AS_NODE`、
   `CHROME_CRASHPAD_PIPE_NAME` 等干扰变量；每次尝试写入 `launch.log`。
   打包运行时由 Electron 33.4.11 升级到 38.8.6
+- 客户端更新器：增量更新后的自动重启改为优先经 `NEVO.exe` 启动器启动，
+  避免重启后丢失 `--no-sandbox` 等兜底参数
 
 ### 测试
 - 新增 VideoRelay TCP 中继 6 项 GTest：重复下发、纯 TCP 接收、频道隔离、包头身份伪造、
