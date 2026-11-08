@@ -1705,7 +1705,47 @@ def _idle_exit_check():
         _idle_timer = None
 
 
+def _start_parent_watchdog():
+    """当 Electron 主进程消失时自动退出。
+
+    Electron 主进程可能被安全软件/覆盖层（如 GamePP GPP64.dll）注入后
+    以 0xc0000005 硬崩溃，此时 JS 的 before-quit / process.exit 清理不会执行，
+    网关会残留并占用 8088，导致下次启动被误判为“已有实例”而退出。
+    运行时会通过环境变量 NEVO_PARENT_PID 传入父进程 PID。
+    """
+    if os.name != "nt":
+        return
+    raw = os.environ.get("NEVO_PARENT_PID", "")
+    try:
+        parent_pid = int(raw)
+    except (TypeError, ValueError):
+        return
+    if parent_pid <= 0:
+        return
+
+    def _watch():
+        import ctypes
+        kernel32 = ctypes.windll.kernel32
+        SYNCHRONIZE = 0x00100000
+        WAIT_OBJECT_0 = 0
+        handle = kernel32.OpenProcess(SYNCHRONIZE, False, parent_pid)
+        if not handle:
+            return
+        try:
+            while True:
+                # 每 2 秒检查一次父进程是否已退出
+                if kernel32.WaitForSingleObject(handle, 2000) == WAIT_OBJECT_0:
+                    print("[GATEWAY] Parent process exited, stopping gateway...")
+                    os._exit(0)
+        finally:
+            kernel32.CloseHandle(handle)
+
+    threading.Thread(target=_watch, name="nevo-parent-watchdog", daemon=True).start()
+    print(f"[GATEWAY] Parent watchdog enabled (parent pid={parent_pid})")
+
+
 def main():
+    _start_parent_watchdog()
     # 安装 stdout/stderr Tee：日志进内存缓冲（设置页实时日志 + 崩溃诊断）
     _install_log_tee()
     print("=" * 56)

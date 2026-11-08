@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Text;
@@ -19,9 +20,13 @@ static class NevoLauncher
 {
     const int StartupTimeoutMs = 12000;
     const int AliveNoWindowGraceMs = 5000;
+    // After the window appears, keep watching: overlay injections (e.g. GamePP
+    // GPP64.dll) can crash the runtime a few seconds after the UI is shown.
+    const int StabilityWindowMs = 15000;
 
     static string _dir;
     static string _logFile;
+    static string _userDataDir;
 
     [STAThread]
     static int Main(string[] args)
@@ -38,6 +43,49 @@ static class NevoLauncher
                 "未找到 NEVO-runtime.exe，客户端文件不完整。\n\n请重新解压完整客户端目录。",
                 "NEVO 启动失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
             return 2;
+        }
+
+        // Preflight: if no client runtime is running, any nevo_gateway.exe left
+        // behind belongs to a previous hard crash. Clean it up so port 8088 is
+        // free and the next start is not misdetected as "another instance".
+        try
+        {
+            int runningRuntimes = Process.GetProcessesByName("NEVO-runtime").Length;
+            Log("preflight: running NEVO-runtime processes=" + runningRuntimes);
+            if (runningRuntimes == 0)
+            {
+                KillProcessesByName("nevo_gateway", "stale gateway");
+            }
+        }
+        catch (Exception ex)
+        {
+            Log("preflight cleanup failed: " + ex.Message);
+        }
+        LogOverlayProcesses();
+
+        // Portable profile: keep Electron's userData (lock file, cache, settings)
+        // inside the client directory. Writing to %APPDATA% is frequently blocked
+        // by security software for unsigned apps, which makes the single-instance
+        // lock and cache initialization fail.
+        _userDataDir = Path.Combine(_dir, "userdata");
+        try
+        {
+            Directory.CreateDirectory(_userDataDir);
+            Log("portable userData dir: " + _userDataDir);
+        }
+        catch (Exception ex)
+        {
+            Log("create portable userData dir failed: " + ex.Message);
+            _userDataDir = null;
+        }
+
+        // Best-effort: stop GamePP's scheduled task. Its injected GPP64.dll can
+        // crash Electron a few seconds after the window appears.
+        if (Process.GetProcessesByName("GamePPLite").Length > 0 ||
+            Process.GetProcessesByName("GPPPlatform").Length > 0)
+        {
+            Log("GamePP detected; ending its scheduled task (best effort)");
+            RunHidden("schtasks.exe", "/End /TN GamePlusPlus");
         }
 
         // Ordered by least invasive first. The default attempt keeps Chromium
@@ -64,7 +112,7 @@ static class NevoLauncher
                 psi.WorkingDirectory = _dir;
                 psi.UseShellExecute = false;
                 psi.CreateNoWindow = true;
-                psi.Arguments = BuildArguments(flags, args);
+                psi.Arguments = BuildArguments(flags, args, _userDataDir);
 
                 // Do not inherit environment variables that break Electron when the
                 // client is started from an IDE / agent / Electron-based terminal.
@@ -77,8 +125,22 @@ static class NevoLauncher
                 bool started = WaitForStartup(process);
                 if (started)
                 {
-                    Log("attempt " + label + " succeeded");
-                    return 0;
+                    Log("attempt " + label + " window appeared; monitoring stability for " +
+                        (StabilityWindowMs / 1000) + "s");
+                    if (WaitForStability(process))
+                    {
+                        Log("attempt " + label + " stable; launcher exiting");
+                        return 0;
+                    }
+                    lastExitCode = process.HasExited ? process.ExitCode : 0;
+                    Log("attempt " + label + " crashed after UI shown; exit=" + FormatCode(lastExitCode));
+                    if (lastExitCode == 0)
+                    {
+                        Log("normal quit during stability window; launcher exiting");
+                        return 0;
+                    }
+                    CleanupAfterCrash();
+                    continue;
                 }
 
                 lastExitCode = process.HasExited ? process.ExitCode : 0;
@@ -104,13 +166,91 @@ static class NevoLauncher
         Log("all attempts failed; last exit=" + FormatCode(lastExitCode));
         MessageBox.Show(
             "NEVO 启动失败（运行时以 " + FormatCode(lastExitCode) + " 退出）。\n\n" +
-            "最常见原因：安全软件拦截了 Electron 的启动。\n" +
-            "  1) 将整个客户端目录加入 360 安全卫士 / Windows 安全中心的信任（白名单）；\n" +
-            "  2) 如装有 EA / BattlEye 等反作弊服务，请临时退出后重试；\n" +
+            "最常见原因：安全软件/游戏覆盖层向进程注入 DLL 后导致 Electron 崩溃。\n" +
+            "  1) 退出或卸载 游戏加加(GamePP)、360 主动防御、EA/BattlEye 覆盖层后重试；\n" +
+            "  2) 将整个客户端目录加入安全软件信任（白名单）；\n" +
             "  3) 也可运行目录里的 NEVO-debug.bat 抓取日志。\n\n" +
             "详细日志: " + _logFile,
             "NEVO 启动失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
         return 1;
+    }
+
+    // Keep watching after the window appears: injected overlay DLLs (GamePP
+    // GPP64.dll / EA overlay) can raise an access violation a few seconds later.
+    static bool WaitForStability(Process process)
+    {
+        Stopwatch sw = Stopwatch.StartNew();
+        while (sw.ElapsedMilliseconds < StabilityWindowMs)
+        {
+            if (process.HasExited) return false;
+            Thread.Sleep(300);
+        }
+        return true;
+    }
+
+    static void RunHidden(string file, string arguments)
+    {
+        try
+        {
+            ProcessStartInfo psi = new ProcessStartInfo(file, arguments);
+            psi.UseShellExecute = false;
+            psi.CreateNoWindow = true;
+            psi.WindowStyle = ProcessWindowStyle.Hidden;
+            Process p = Process.Start(psi);
+            if (p != null) p.WaitForExit(5000);
+        }
+        catch (Exception ex)
+        {
+            Log("RunHidden " + file + " failed: " + ex.Message);
+        }
+    }
+
+    static void CleanupAfterCrash()
+    {
+        KillProcessesByName("nevo_gateway", "gateway after crash");
+        Thread.Sleep(500);
+    }
+
+    static void KillProcessesByName(string name, string label)
+    {
+        int killed = 0;
+        foreach (Process p in Process.GetProcessesByName(name))
+        {
+            try
+            {
+                p.Kill();
+                killed++;
+            }
+            catch (Exception ex)
+            {
+                Log("kill " + label + " pid=" + p.Id + " failed: " + ex.Message);
+            }
+        }
+        if (killed > 0) Log("killed " + killed + " " + label + " process(es)");
+    }
+
+    // Log known overlay/security processes that are known to inject DLLs into
+    // Electron and crash it. Helpful when the client still fails on user machines.
+    static void LogOverlayProcesses()
+    {
+        string[] names =
+        {
+            "GamePPLite", "GPPPlatform", "GPP_USB_Center", "GamePP",
+            "EAAntiCheat.GameService", "360Tray", "ZhuDongFangYu",
+        };
+        List<string> found = new List<string>();
+        foreach (string name in names)
+        {
+            try
+            {
+                if (Process.GetProcessesByName(name).Length > 0) found.Add(name);
+            }
+            catch { /* ignore */ }
+        }
+        if (found.Count > 0)
+        {
+            Log("overlay-like processes running: " + string.Join(",", found.ToArray()));
+        }
     }
 
     static bool WaitForStartup(Process process)
@@ -132,9 +272,13 @@ static class NevoLauncher
         return !process.HasExited;
     }
 
-    static string BuildArguments(string[] flags, string[] userArgs)
+    static string BuildArguments(string[] flags, string[] userArgs, string userDataDir)
     {
         StringBuilder sb = new StringBuilder();
+        if (!string.IsNullOrEmpty(userDataDir))
+        {
+            sb.Append("--user-data-dir=\"").Append(userDataDir).Append("\" ");
+        }
         foreach (string flag in flags)
         {
             sb.Append(flag).Append(' ');

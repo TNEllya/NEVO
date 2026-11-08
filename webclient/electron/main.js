@@ -14,11 +14,12 @@ const fs = require('fs');
 // ============================================================
 const MAX_STARTUP_LOG_BYTES = 512 * 1024;
 
+// Logs live next to the executable first (always easy for users to find),
+// then userData, then TEMP as a last resort.
 function startupLogPaths() {
   const paths = [];
-  try { paths.push(path.join(app.getPath('userData'), 'startup.log')); } catch (_) { /* app not ready */ }
-  // 客户端目录通常可写（甚至在受限沙箱中也在工作区内），便于用户直接取日志
   try { paths.push(path.join(path.dirname(process.execPath), 'startup.log')); } catch (_) { /* ignore */ }
+  try { paths.push(path.join(app.getPath('userData'), 'startup.log')); } catch (_) { /* app not ready */ }
   paths.push(path.join(process.env.TEMP || process.env.TMP || '.', 'nevo-startup.log'));
   return paths;
 }
@@ -26,14 +27,38 @@ function startupLogPaths() {
 // Pick the first writable log path for auxiliary logs (e.g. gateway.log).
 function pickWritableLogPath(fileName) {
   const candidates = [];
-  try { candidates.push(path.join(app.getPath('userData'), fileName)); } catch (_) { /* ignore */ }
   try { candidates.push(path.join(path.dirname(process.execPath), fileName)); } catch (_) { /* ignore */ }
+  try { candidates.push(path.join(app.getPath('userData'), fileName)); } catch (_) { /* ignore */ }
   candidates.push(path.join(process.env.TEMP || process.env.TMP || '.', fileName));
   for (const file of candidates) {
     try { fs.appendFileSync(file, ''); return file; } catch (_) { /* try next */ }
   }
   return null;
 }
+
+// Portable fallback for direct `NEVO-runtime.exe` launches: if the default
+// %APPDATA% profile is not writable (security software / restricted account),
+// move Electron's userData into the client directory before it is used.
+function ensureWritableUserData() {
+  const hasUserDataFlag = process.argv.some(
+    (a) => a === '--user-data-dir' || a.startsWith('--user-data-dir='));
+  if (hasUserDataFlag) return;
+  try {
+    const current = app.getPath('userData');
+    fs.mkdirSync(current, { recursive: true });
+    const probe = path.join(current, '.write_probe');
+    fs.writeFileSync(probe, 'ok');
+    fs.unlinkSync(probe);
+  } catch (e) {
+    const portable = path.join(path.dirname(process.execPath), 'userdata');
+    try {
+      fs.mkdirSync(portable, { recursive: true });
+      app.setPath('userData', portable);
+    } catch (_) { /* give up; app may still work with read-only profile */ }
+  }
+}
+
+ensureWritableUserData();
 
 function startupLog(message) {
   const line = `[${new Date().toISOString()}] [pid:${process.pid}] ${message}\n`;
@@ -234,6 +259,9 @@ function startGateway() {
     ...process.env,
     NEVO_WEB_HOST: GATEWAY_HOST,
     NEVO_WEB_PORT: String(GATEWAY_PORT),
+    // 网关侧父进程看门狗：Electron 被注入/硬崩溃时 JS 清理不会执行，
+    // 网关据此在父进程消失后自动退出，避免残留占用 8088 影响下次启动。
+    NEVO_PARENT_PID: String(process.pid),
   };
 
   try {
