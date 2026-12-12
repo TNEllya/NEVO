@@ -22,9 +22,9 @@ version: "3.8"
 services:
   nevo-server:
     build:
-      context: .
-      dockerfile: Dockerfile
-    image: nevo-server:latest
+      context: ..
+      dockerfile: ../Dockerfile
+    image: nellya/nevo-server:latest
     container_name: nevo-server
     restart: unless-stopped
 
@@ -33,7 +33,6 @@ services:
       - "${NEVO_UDP_PORT:-24431}:24431/udp"          # Voice media (RTP/Opus)
       - "${NEVO_VIDEO_UDP_PORT:-24432}:24432/udp"    # Video/screen-share media
       - "${NEVO_CONTROL_PORT:-24433}:24433/tcp"      # Management JSON-over-TCP
-      - "${NEVO_WEB_PORT:-8090}:8090/tcp"            # Web management UI
 
     volumes:
       - nevo_data:/var/lib/nevo                       # SQLite DB and uploads
@@ -48,7 +47,10 @@ services:
       - NEVO_VIDEO_UDP_PORT=${NEVO_VIDEO_UDP_PORT:-24432}
       - NEVO_CONTROL_PORT=${NEVO_CONTROL_PORT:-24433}
       - NEVO_WEB_HOST=0.0.0.0
-      - NEVO_WEB_PORT=${NEVO_WEB_PORT:-8090}
+      -      # Optional comma-separated public hostname(s) for the management UI.
+      # IP-literal Host headers (e.g. http://203.0.113.10:8090) are allowed
+      # automatically; set this only when serving the UI through a domain.
+      - NEVO_WEB_ALLOWED_HOSTS=${NEVO_WEB_ALLOWED_HOSTS:-}
       - NEVO_MAX_USERS=${NEVO_MAX_USERS:-100}
       - NEVO_LOG_LEVEL=${NEVO_LOG_LEVEL:-info}
       - NEVO_THREADS=${NEVO_THREADS:-4}

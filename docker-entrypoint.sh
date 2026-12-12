@@ -5,7 +5,6 @@
 # Responsibilities:
 #   - Initialize configuration from example when missing
 #   - Override config values with environment variables
-#   - Start the bundled web management proxy (external access)
 #   - Start nevo_server and forward shutdown signals
 #   - Graceful shutdown on SIGTERM/SIGINT
 # ============================================================
@@ -14,8 +13,6 @@ set -e
 
 CONFIG_FILE="/etc/nevo/server_config.json"
 DB_PATH="/var/lib/nevo/nevo_server.db"
-WEB_ROOT="/usr/share/nevo/web"
-WEB_PID=""
 SERVER_PID=""
 
 log() {
@@ -59,25 +56,6 @@ build_args() {
 }
 
 # ---------------------------------------------------------------------------
-# Start the web management proxy so it is reachable from outside the container
-# ---------------------------------------------------------------------------
-start_web_proxy() {
-    if [ ! -f "$WEB_ROOT/server.py" ]; then
-        log "WARNING: Web proxy not found at $WEB_ROOT/server.py"
-        return 0
-    fi
-
-    export NEVO_WEB_HOST="${NEVO_WEB_HOST:-0.0.0.0}"
-    export NEVO_WEB_PORT="${NEVO_WEB_PORT:-8090}"
-    export NEVO_CONTROL_PORT="${NEVO_CONTROL_PORT:-24433}"
-    export NEVO_WEB_ROOT="$WEB_ROOT"
-
-    log "Starting web management proxy on ${NEVO_WEB_HOST}:${NEVO_WEB_PORT}"
-    python3 "$WEB_ROOT/server.py" &
-    WEB_PID=$!
-}
-
-# ---------------------------------------------------------------------------
 # Graceful shutdown
 # ---------------------------------------------------------------------------
 cleanup() {
@@ -86,11 +64,6 @@ cleanup() {
     if [ -n "$SERVER_PID" ]; then
         kill -TERM "$SERVER_PID" 2>/dev/null || true
         wait "$SERVER_PID" 2>/dev/null || true
-    fi
-
-    if [ -n "$WEB_PID" ]; then
-        kill -TERM "$WEB_PID" 2>/dev/null || true
-        wait "$WEB_PID" 2>/dev/null || true
     fi
 
     log "NEVO server stopped."
@@ -106,11 +79,6 @@ init_config
 
 SERVER_ARGS=$(build_args)
 log "Starting nevo_server with args: $SERVER_ARGS"
-
-# Start web proxy first. nevo_server also tries to start one internally,
-# but that instance binds to 127.0.0.1 only. The container needs external
-# access, so we provide a separate proxy bound to 0.0.0.0.
-start_web_proxy
 
 /usr/local/bin/nevo_server $SERVER_ARGS &
 SERVER_PID=$!

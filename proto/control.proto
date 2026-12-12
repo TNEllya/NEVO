@@ -81,6 +81,10 @@ enum MessageType {
     MSG_BIND_OWNER_REQUEST = 70;
     MSG_BIND_OWNER_RESPONSE = 71;
 
+    // 频道采样率（管理员，服务端生效）
+    MSG_SET_CHANNEL_QUALITY_REQUEST = 72;
+    MSG_SET_CHANNEL_QUALITY_RESPONSE = 73;
+
     // 视频通话
     MSG_VIDEO_CALL_REQUEST = 80;
     MSG_VIDEO_CALL_RESPONSE = 81;
@@ -429,10 +433,25 @@ message VideoProfile {
     uint32 target_bitrate_kbps = 5;
 }
 
+message SetChannelQualityRequest {
+    uint64 channel_id = 1;
+    uint32 sample_rate = 2;
+}
+
+message SetChannelQualityResponse {
+    nevo.common.ResultCode result = 1;
+    string message = 2;
+}
+
 message VideoCallRequest {
     uint64 target_user_id = 1;
     uint64 call_id = 2;
     repeated VideoCodecCapability capabilities = 3;
+    // 以下字段为自定义线格式（Python/Android 客户端）追加，保持向后兼容：
+    // caller_id/callee_id 由服务端在转发时填充，target_user_id 仍保留给旧客户端。
+    uint64 caller_id = 4;
+    uint64 callee_id = 5;
+    VideoProfile requested_profile = 6;
 }
 
 message VideoCallResponse {
@@ -507,6 +526,8 @@ message ControlMessage {
         ScreenShareState screen_share_state = 62;
         BindOwnerRequest bind_owner_request = 70;
         BindOwnerResponse bind_owner_response = 71;
+        SetChannelQualityRequest set_channel_quality_request = 72;
+        SetChannelQualityResponse set_channel_quality_response = 73;
         VideoCallRequest video_call_request = 80;
         VideoCallResponse video_call_response = 81;
         VideoCallHangup video_call_hangup = 82;

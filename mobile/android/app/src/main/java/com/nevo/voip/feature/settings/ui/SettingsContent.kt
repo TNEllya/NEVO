@@ -28,12 +28,14 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -68,6 +70,8 @@ fun SettingsContent(
     var pttEnabled by remember { mutableStateOf(false) }
     var vadSensitivity by remember { mutableFloatStateOf(0f) }
     var noiseSuppression by remember { mutableFloatStateOf(0f) }
+    var targetSpeaker by remember { mutableStateOf(false) }
+    var voiceprintDim by remember { mutableIntStateOf(0) }
     var showUpdateDialog by remember { mutableStateOf(false) }
     var pendingReleaseInfo by remember { mutableStateOf<ReleaseInfo?>(null) }
 
@@ -77,6 +81,8 @@ fun SettingsContent(
         pttEnabled = preferences.pttEnabled.first()
         vadSensitivity = preferences.vadSensitivity.first().toFloat()
         noiseSuppression = preferences.noiseSuppressionLevel.first().toFloat()
+        targetSpeaker = preferences.targetSpeakerEnabled.first()
+        voiceprintDim = preferences.targetSpeakerEmbedding.first()?.size ?: 0
     }
 
     if (showUpdateDialog) {
@@ -237,6 +243,56 @@ fun SettingsContent(
             Spacer(Modifier.height(16.dp))
             HorizontalDivider()
 
+            SettingsSectionHeader("Target Speaker")
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "只收录我的声音（实验性）",
+                        style = MaterialTheme.typography.bodyLarge
+                    )
+                    Text(
+                        text = if (voiceprintDim == TARGET_SPEAKER_DIM) {
+                            "已录入声纹（${voiceprintDim} 维）。开启后编码前只保留你的声音。"
+                        } else {
+                            "还没有声纹：请先在桌面端设置页录制一段，再导入本机。"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Switch(
+                    checked = targetSpeaker,
+                    enabled = voiceprintDim == TARGET_SPEAKER_DIM,
+                    onCheckedChange = {
+                        targetSpeaker = it
+                        scope.launch { preferences.setTargetSpeakerEnabled(it) }
+                    }
+                )
+            }
+            if (voiceprintDim == TARGET_SPEAKER_DIM) {
+                TextButton(
+                    onClick = {
+                        targetSpeaker = false
+                        voiceprintDim = 0
+                        scope.launch {
+                            preferences.setTargetSpeakerEnabled(false)
+                            preferences.setTargetSpeakerEmbedding(null)
+                        }
+                    },
+                    modifier = Modifier.padding(start = 8.dp)
+                ) {
+                    Text("清除声纹")
+                }
+            }
+
+            Spacer(Modifier.height(16.dp))
+            HorizontalDivider()
+
             SettingsSectionHeader("About")
             Row(
                 modifier = Modifier
@@ -330,6 +386,9 @@ private fun LanguageOption(label: String, selected: Boolean, onClick: () -> Unit
         )
     }
 }
+
+/** 与 src/core 的 TseMaskProvider 以及桌面端 embedModel 保持一致。 */
+private const val TARGET_SPEAKER_DIM = 192
 
 private fun Context.findActivity(): Activity? {
     var ctx = this

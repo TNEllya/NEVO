@@ -469,6 +469,31 @@ boost::asio::awaitable<Result<void>> ClientCore::leaveChannel()
     co_return Ok();
 }
 
+void ClientCore::setSpeakingState(bool speaking)
+{
+    // 去重交给调用方（NetSession 只在 VAD 状态翻转时调用），此处保持无状态
+    if (!network_mgr_ || !network_mgr_->isTcpConnected()) {
+        return;
+    }
+
+    control::ControlMessage msg;
+    // oneof 中没有 speaking_state 字段：线上 case_value=36（MSG_SPEAKING_STATE），
+    // 载荷是单个 bool；服务端 decodeSpeakingState 会写进 user_speaking，
+    // 并以会话里的 user_id 广播给同频道。
+    msg.mutable_user_speaking()->set_speaking(speaking);
+
+    // 线上 case_value=36（MSG_SPEAKING_STATE），core 的 ControlMessageType 枚举里没有这一项，
+    // 用本地常量表达，避免改动受保护的 src/core 公共头文件。
+    constexpr auto kSpeakingState =
+        static_cast<ControlMessageType>(36);
+
+    boost::asio::co_spawn(io_ctx_,
+        [this, msg = std::move(msg)]() mutable -> boost::asio::awaitable<void> {
+            co_await network_mgr_->sendControl(msg, kSpeakingState, 0);
+        },
+        boost::asio::detached);
+}
+
 void ClientCore::setMuted(bool muted)
 {
     muted_.store(muted, std::memory_order_release);
@@ -714,6 +739,26 @@ void ClientCore::handleControlMessage(const control::ControlMessage& message,
         // ------------------------------------------------------------------
         // 管理操作响应
         // ------------------------------------------------------------------
+        case ControlMessageType::SetChannelQualityResponse: {
+            if (message.has_set_channel_quality_response()) {
+                const auto& resp = message.set_channel_quality_response();
+                const bool ok = resp.result() == common::ResultCode::OK;
+                NEVO_LOG_INFO("client", "SetChannelQuality response: {} ({})", ok, resp.message());
+                handleAdminActionResponse(ok, resp.message());
+            }
+            break;
+        }
+        case ControlMessageType::AdminAuthResponse: {
+            if (message.has_admin_auth_response()) {
+                const auto& resp = message.admin_auth_response();
+                const bool ok = resp.result() == common::ResultCode::OK;
+                NEVO_LOG_INFO("client", "AdminAuthResponse ok={} message={}", ok, resp.message());
+                if (onAdminAuthResult) {
+                    onAdminAuthResult(ok, resp.message());
+                }
+            }
+            break;
+        }
         case ControlMessageType::SetAdminResponse: {
             if (message.has_set_admin_response()) {
                 const auto& resp = message.set_admin_response();
@@ -975,6 +1020,9 @@ void ClientCore::handleChannelEvent(const control::ControlMessage& message,
                 std::vector<ChannelInfo> channels;
                 channels.reserve(ch_vec.size());
 
+                std::vector<ChannelDirectoryEntry> directory;
+                directory.reserve(ch_vec.size());
+
                 for (const auto& ch : ch_vec) {
                     ChannelInfo info;
                     info.channel_id = ChannelId(ch.id());
@@ -985,12 +1033,33 @@ void ClientCore::handleChannelEvent(const control::ControlMessage& message,
                         info.user_ids.push_back(UserId(user.id()));
                     }
                     channels.push_back(std::move(info));
+
+                    ChannelDirectoryEntry entry;
+                    entry.channel_id = ch.id();
+                    entry.parent_id = ch.parent_id();
+                    entry.name = ch.name();
+                    entry.sample_rate = ch.sample_rate();
+                    entry.members.reserve(static_cast<size_t>(ch.users().size()));
+                    for (const auto& user : ch.users()) {
+                        ChannelDirectoryEntry::Member m;
+                        m.id = user.id();
+                        m.name = user.username();
+                        m.status = static_cast<uint32_t>(user.status());
+                        m.muted = user.muted();
+                        m.deafened = user.deafened();
+                        m.group_id = user.group_id();
+                        entry.members.push_back(std::move(m));
+                    }
+                    directory.push_back(std::move(entry));
                 }
 
                 NEVO_LOG_INFO("client", "Parsed {} channels from server", channels.size());
 
                 if (onChannelList) {
                     onChannelList(channels);
+                }
+                if (onChannelDirectory) {
+                    onChannelDirectory(directory);
                 }
             }
             break;
@@ -1566,6 +1635,125 @@ void ClientCore::sendKickUserRequest(uint64_t user_id, const std::string& reason
                 NEVO_LOG_WARN("client", "Failed to send KickUserRequest: {}",
                               result.error().message());
                 handleAdminActionResponse(false, result.error().message());
+            }
+        },
+        boost::asio::detached);
+}
+
+void ClientCore::sendCreateChannelRequest(const std::string& name, uint64_t parent_id)
+{
+    if (!network_mgr_ || !network_mgr_->isTcpConnected()) {
+        NEVO_LOG_WARN("client", "Cannot send create channel request: not connected");
+        handleAdminActionResponse(false, "Not connected to server");
+        return;
+    }
+    control::ControlMessage msg;
+    auto* req = msg.mutable_create_channel();
+    req->set_name(name);
+    req->set_parent_id(parent_id);
+    boost::asio::co_spawn(io_ctx_,
+        [this, msg]() mutable -> boost::asio::awaitable<void> {
+            auto result = co_await network_mgr_->sendControl(
+                msg, ControlMessageType::CreateChannel, 0);
+            if (!result) {
+                NEVO_LOG_WARN("client", "Failed to send CreateChannel: {}", result.error().message());
+                handleAdminActionResponse(false, result.error().message());
+            }
+        },
+        boost::asio::detached);
+}
+
+void ClientCore::sendRenameChannelRequest(uint64_t channel_id, const std::string& new_name)
+{
+    if (!network_mgr_ || !network_mgr_->isTcpConnected()) {
+        NEVO_LOG_WARN("client", "Cannot send rename channel request: not connected");
+        handleAdminActionResponse(false, "Not connected to server");
+        return;
+    }
+    control::ControlMessage msg;
+    auto* req = msg.mutable_rename_channel();
+    req->set_channel_id(channel_id);
+    req->set_new_name(new_name);
+    boost::asio::co_spawn(io_ctx_,
+        [this, msg]() mutable -> boost::asio::awaitable<void> {
+            auto result = co_await network_mgr_->sendControl(
+                msg, ControlMessageType::RenameChannel, 0);
+            if (!result) {
+                NEVO_LOG_WARN("client", "Failed to send RenameChannel: {}", result.error().message());
+                handleAdminActionResponse(false, result.error().message());
+            }
+        },
+        boost::asio::detached);
+}
+
+void ClientCore::sendDeleteChannelRequest(uint64_t channel_id)
+{
+    if (!network_mgr_ || !network_mgr_->isTcpConnected()) {
+        NEVO_LOG_WARN("client", "Cannot send delete channel request: not connected");
+        handleAdminActionResponse(false, "Not connected to server");
+        return;
+    }
+    control::ControlMessage msg;
+    auto* req = msg.mutable_delete_channel();
+    req->set_channel_id(channel_id);
+    boost::asio::co_spawn(io_ctx_,
+        [this, msg]() mutable -> boost::asio::awaitable<void> {
+            auto result = co_await network_mgr_->sendControl(
+                msg, ControlMessageType::DeleteChannel, 0);
+            if (!result) {
+                NEVO_LOG_WARN("client", "Failed to send DeleteChannel: {}", result.error().message());
+                handleAdminActionResponse(false, result.error().message());
+            }
+        },
+        boost::asio::detached);
+}
+
+void ClientCore::sendSetChannelQualityRequest(uint64_t channel_id, uint32_t sample_rate)
+{
+    if (!network_mgr_ || !network_mgr_->isTcpConnected()) {
+        NEVO_LOG_WARN("client", "Cannot send set channel quality: not connected");
+        handleAdminActionResponse(false, "Not connected to server");
+        return;
+    }
+    control::ControlMessage msg;
+    auto* req = msg.mutable_set_channel_quality_request();
+    req->set_channel_id(channel_id);
+    req->set_sample_rate(sample_rate);
+    boost::asio::co_spawn(io_ctx_,
+        [this, msg]() mutable -> boost::asio::awaitable<void> {
+            auto result = co_await network_mgr_->sendControl(
+                msg, ControlMessageType::SetChannelQualityRequest, 0);
+            if (!result) {
+                NEVO_LOG_WARN("client", "Failed to send SetChannelQuality: {}", result.error().message());
+                handleAdminActionResponse(false, result.error().message());
+            }
+        },
+        boost::asio::detached);
+}
+
+void ClientCore::sendAdminAuthRequest(const std::string& password)
+{
+    if (!network_mgr_ || !network_mgr_->isTcpConnected()) {
+        NEVO_LOG_WARN("client", "Cannot send admin auth request: not connected");
+        if (onAdminAuthResult) {
+            onAdminAuthResult(false, "Not connected to server");
+        }
+        return;
+    }
+
+    control::ControlMessage msg;
+    msg.mutable_admin_auth_request()->set_password(password);
+
+    boost::asio::co_spawn(io_ctx_,
+        [this, msg]() mutable -> boost::asio::awaitable<void> {
+            auto result = co_await network_mgr_->sendControl(
+                msg, ControlMessageType::AdminAuthRequest, 0);
+            if (!result) {
+                NEVO_LOG_WARN("client", "Failed to send AdminAuthRequest: {}",
+                              result.error().message());
+                if (onAdminAuthResult) {
+                    onAdminAuthResult(false, result.error().message());
+                }
             }
         },
         boost::asio::detached);

@@ -32,8 +32,8 @@ import sys
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 SOURCE_ROOTS = {
-    "src", "tests", "mobile", "proto", "webclient",
-    "web", "scripts", "installer", "cmake", "tools",
+    "src", "tests", "mobile", "proto",
+    "scripts", "cmake", "tools", "client-qt",
 }
 SOURCE_EXTS = {
     ".h", ".hpp", ".hh", ".c", ".cc", ".cpp",

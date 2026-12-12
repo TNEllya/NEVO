@@ -41,6 +41,12 @@ add_library(nevo_jni SHARED
     jni_bridge.cpp
     jni_audio.cpp
     jni_crypto.cpp
+    # 目标说话人分离（「只收录我的声音」）：与桌面/服务端共用的 C++ 核心
+    ${NEVO_SRC_ROOT}/src/core/src/audio/TseStage.cpp
+    ${NEVO_SRC_ROOT}/src/core/src/audio/TseProcessor.cpp
+    ${NEVO_SRC_ROOT}/src/core/src/audio/dsp/Fft.cpp
+    ${NEVO_SRC_ROOT}/src/core/src/audio/dsp/Stft.cpp
+    ${NEVO_SRC_ROOT}/src/core/src/audio/dsp/SoftGate.cpp
 )
 
 find_library(sodium-lib sodium)

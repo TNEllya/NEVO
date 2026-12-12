@@ -53,6 +53,9 @@ add_executable(audio_test
     audio_tests/TestOpusCodec.cpp
     audio_tests/TestResampler.cpp
     audio_tests/TestVoiceActivity.cpp
+    audio_tests/TestTseDsp.cpp
+    audio_tests/TestTseProcessor.cpp
+    audio_tests/TestTseStage.cpp
 )
 target_link_libraries(audio_test
     PRIVATE

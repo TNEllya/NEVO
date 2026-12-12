@@ -237,3 +237,17 @@ message(STATUS "  OpenSSL:   ${OPENSSL_VERSION}")
 message(STATUS "  Qt6 GUI:   ${NEVO_HAS_QT}")
 message(STATUS "  Tests:     ${BUILD_TESTING}")
 message(STATUS "============================================================")
+
+# ============================================================
+# Qt (QML) 客户端（可选，默认 OFF）
+#   cmake -DNEVO_BUILD_QT_CLIENT=ON -DCMAKE_PREFIX_PATH=C:/Qt/6.8.3/msvc2022_64
+# 子目录内会检测 nevo_client 目标：存在则接入真实协议层，否则只编 UI 壳。
+# ============================================================
+option(NEVO_BUILD_QT_CLIENT "Build the Qt/QML desktop client (client-qt)" OFF)
+if(NEVO_BUILD_QT_CLIENT)
+    if(NEVO_HAS_QT)
+        add_subdirectory(client-qt)
+    else()
+        message(WARNING "NEVO_BUILD_QT_CLIENT=ON but Qt6 was not found; skipping client-qt")
+    endif()
+endif()

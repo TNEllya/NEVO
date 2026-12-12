@@ -137,6 +137,30 @@ using ChatMessageCallback = std::function<void(uint64_t sender_id,
 /// 频道列表更新回调
 using ChannelListCallback = std::function<void(const std::vector<ChannelInfo>& channels)>;
 
+/// 频道目录条目：在 ChannelInfo 之外保留成员用户名/状态，供 GUI 直接渲染成员列表。
+/// 协议里的 ChannelListUpdate 每个频道都带 UserInfo（含 username/muted/deafened/group_id），
+/// 而 core 的 ChannelInfo 只保存 UserId，故单独提供这份富信息（纯附加，不影响既有回调）。
+struct ChannelDirectoryEntry {
+    struct Member {
+        uint64_t id = 0;
+        std::string name;
+        uint32_t status = 0;      ///< nevo.common.UserStatus
+        bool muted = false;
+        bool deafened = false;
+        bool speaking = false;    ///< 由 UserSpeaking 事件本地维护（协议目录里没有该字段）
+        uint32_t group_id = 3;    ///< 3 = 普通用户，1/2 = 管理（由服务端下发）
+    };
+
+    uint64_t channel_id = 0;
+    uint64_t parent_id = 0;
+    std::string name;
+    uint32_t sample_rate = 0;  ///< 服务端下发的频道采样率（Hz），0 = 未设置
+    std::vector<Member> members;
+};
+
+/// 频道目录（含成员信息）更新回调
+using ChannelDirectoryCallback = std::function<void(const std::vector<ChannelDirectoryEntry>& channels)>;
+
 /// 延迟更新回调（延迟毫秒数）
 using LatencyUpdateCallback = std::function<void(int latency_ms)>;
 
@@ -297,6 +321,11 @@ public:
      */
     void setPttActive(bool active);
 
+    /// 上报本地说话状态（VAD/连续模式）
+    /// 服务端会据此向同频道广播 UserSpeaking，其他客户端据此高亮说话人。
+    /// 从 UI 线程调用即可，内部异步发送。
+    void setSpeakingState(bool speaking);
+
     // ============================================================
     // 设备管理（转发到 AudioEngine）
     // ============================================================
@@ -407,6 +436,9 @@ public:
     /// 频道列表更新回调
     ChannelListCallback onChannelList;
 
+    /// 频道目录（含成员用户名/状态）更新回调
+    ChannelDirectoryCallback onChannelDirectory;
+
     /// 延迟更新回调
     LatencyUpdateCallback onLatencyUpdate;
 
@@ -421,6 +453,9 @@ public:
 
     /// 管理操作结果回调 (success, message)
     std::function<void(bool, const std::string&)> onAdminActionResult;
+
+    /// 管理员认证结果（MSG_ADMIN_AUTH_RESPONSE）
+    std::function<void(bool, const std::string&)> onAdminAuthResult;
 
     /**
      * @brief 发送服主绑定请求
@@ -456,6 +491,19 @@ public:
      * @param expires_at 过期时间（Unix时间戳，0=永久）
      */
     void sendBanUserRequest(uint64_t user_id, const std::string& reason = "", uint64_t expires_at = 0);
+
+    /// 校验并激活管理员权限（服务端用 argon2 校验管理员密码）
+    void sendAdminAuthRequest(const std::string& password);
+
+    /// 请求创建频道（parent_id = 0 表示顶层）
+    void sendCreateChannelRequest(const std::string& name, uint64_t parent_id = 0);
+    /// 请求重命名频道
+    void sendRenameChannelRequest(uint64_t channel_id, const std::string& new_name);
+    /// 请求删除频道
+    void sendDeleteChannelRequest(uint64_t channel_id);
+
+    /// 设置频道采样率（仅管理员，服务端保存并广播）
+    void sendSetChannelQualityRequest(uint64_t channel_id, uint32_t sample_rate);
 
     /**
      * @brief 发送移动用户请求

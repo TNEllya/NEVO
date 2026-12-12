@@ -14,6 +14,7 @@
 #include "nevo/server/AudioRelay.h"
 #include "nevo/server/VideoRelay.h"
 #include "nevo/core/common/Logger.h"
+#include "nevo/core/video/VideoTypes.h"
 #include "nevo/network/VoiceCrypto.h"
 #include "nevo/core/protocol/PacketTypes.h"
 
@@ -298,6 +299,9 @@ void ServerCore::start() {
     // Start key rotation timer
     startKeyRotationTimer();
 
+    // Start pending video call timeout sweeper
+    startVideoCallSweepTimer();
+
     if (onServerStateChanged) {
         onServerStateChanged(true);
     }
@@ -369,6 +373,9 @@ void ServerCore::shutdown() {
 
     // Stop key rotation timer
     stopKeyRotationTimer();
+
+    // Stop video call sweeper
+    stopVideoCallSweepTimer();
 
     // Broadcast server stopping event to GUI clients before stopping control server
     if (control_server_) {
@@ -663,6 +670,21 @@ void ServerCore::onClientDisconnected(std::shared_ptr<ClientSession> session) {
         channel_mgr_->removeUserFromChannel(uid);
     }
 
+    // 视频通话清理（锁外）：通知对端 PeerDisconnected，并注销媒体参与者
+    if (uid && !user_has_other_sessions) {
+        auto removed_calls = removeVideoCallsForUser(uid);
+        for (const auto& call : removed_calls) {
+            const UserId peer = (call.caller == uid) ? call.callee : call.caller;
+            control::ControlMessage hangup;
+            auto* h = hangup.mutable_video_call_hangup();
+            h->set_call_id(call.call_id);
+            h->set_reason(static_cast<uint32_t>(video::VideoCallEndReason::PeerDisconnected));
+            if (auto peer_session = getClientSession(peer)) {
+                peer_session->sendControl(hangup, ControlMessageType::VideoCallHangup);
+            }
+        }
+    }
+
     // Trigger UI callbacks outside the lock
     SessionSnapshot ss;
     ss.session_id = sid.value;
@@ -720,6 +742,119 @@ std::shared_ptr<ClientSession> ServerCore::getClientSession(UserId user_id) {
     }
 
     return session_it->second;
+}
+
+// ============================================================
+// 1v1 视频通话信令注册表
+// ============================================================
+
+VideoCallCreateResult ServerCore::createVideoCall(uint64_t call_id, UserId caller, UserId callee) {
+    if (call_id == 0 || !caller || !callee || caller == callee) {
+        return VideoCallCreateResult::InvalidTarget;
+    }
+
+    std::lock_guard<std::mutex> lock(video_calls_mutex_);
+    if (video_calls_.find(call_id) != video_calls_.end()) {
+        return VideoCallCreateResult::AlreadyExists;
+    }
+
+    for (const auto& [id, call] : video_calls_) {
+        if (call.caller == caller || call.callee == caller) {
+            return VideoCallCreateResult::CallerBusy;
+        }
+        if (call.caller == callee || call.callee == callee) {
+            return VideoCallCreateResult::CalleeBusy;
+        }
+    }
+
+    VideoCallInfo info;
+    info.call_id = call_id;
+    info.caller = caller;
+    info.callee = callee;
+    info.accepted = false;
+    info.created_at = std::chrono::steady_clock::now();
+    video_calls_.emplace(call_id, info);
+
+    NEVO_LOG_INFO("server", "Video call created: call_id={}, caller={}, callee={}",
+                  call_id, caller.value, callee.value);
+    return VideoCallCreateResult::Ok;
+}
+
+std::optional<VideoCallInfo> ServerCore::getVideoCall(uint64_t call_id) const {
+    std::lock_guard<std::mutex> lock(video_calls_mutex_);
+    auto it = video_calls_.find(call_id);
+    if (it == video_calls_.end()) {
+        return std::nullopt;
+    }
+    return it->second;
+}
+
+bool ServerCore::acceptVideoCall(uint64_t call_id, UserId callee) {
+    std::lock_guard<std::mutex> lock(video_calls_mutex_);
+    auto it = video_calls_.find(call_id);
+    if (it == video_calls_.end()) {
+        return false;
+    }
+    if (it->second.callee != callee || it->second.accepted) {
+        return false;
+    }
+
+    it->second.accepted = true;
+    if (video_relay_) {
+        video_relay_->registerCallParticipant(call_id, it->second.caller);
+        video_relay_->registerCallParticipant(call_id, it->second.callee);
+    }
+
+    NEVO_LOG_INFO("server", "Video call accepted: call_id={}, caller={}, callee={}",
+                  call_id, it->second.caller.value, it->second.callee.value);
+    return true;
+}
+
+std::optional<VideoCallInfo> ServerCore::endVideoCall(uint64_t call_id, UserId requester) {
+    std::lock_guard<std::mutex> lock(video_calls_mutex_);
+    auto it = video_calls_.find(call_id);
+    if (it == video_calls_.end()) {
+        return std::nullopt;
+    }
+    if (it->second.caller != requester && it->second.callee != requester) {
+        return std::nullopt;
+    }
+
+    VideoCallInfo info = it->second;
+    video_calls_.erase(it);
+    if (video_relay_) {
+        video_relay_->unregisterCall(call_id);
+    }
+
+    NEVO_LOG_INFO("server", "Video call ended: call_id={}, by={}, caller={}, callee={}",
+                  call_id, requester.value, info.caller.value, info.callee.value);
+    return info;
+}
+
+std::vector<VideoCallInfo> ServerCore::removeVideoCallsForUser(UserId user_id) {
+    std::vector<VideoCallInfo> removed;
+    if (!user_id) {
+        return removed;
+    }
+
+    std::lock_guard<std::mutex> lock(video_calls_mutex_);
+    for (auto it = video_calls_.begin(); it != video_calls_.end();) {
+        if (it->second.caller == user_id || it->second.callee == user_id) {
+            removed.push_back(it->second);
+            if (video_relay_) {
+                video_relay_->unregisterCall(it->first);
+            }
+            it = video_calls_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+
+    for (const auto& call : removed) {
+        NEVO_LOG_INFO("server", "Video call removed after disconnect: call_id={}, caller={}, callee={}",
+                      call.call_id, call.caller.value, call.callee.value);
+    }
+    return removed;
 }
 
 // ============================================================
@@ -1267,6 +1402,21 @@ void ServerCore::relayTcpVideoPacket(const uint8_t* data, uint32_t size, UserId 
     }
 }
 
+void ServerCore::setChannelQuality(uint64_t channel_id, uint32_t sample_rate) {
+    {
+        std::lock_guard<std::mutex> lock(channel_quality_mutex_);
+        channel_quality_[channel_id] = sample_rate;
+    }
+    NEVO_LOG_INFO("server", "Channel {} sample rate -> {} Hz", channel_id, sample_rate);
+    broadcastChannelListUpdate();
+}
+
+uint32_t ServerCore::channelQuality(uint64_t channel_id) const {
+    std::lock_guard<std::mutex> lock(channel_quality_mutex_);
+    const auto it = channel_quality_.find(channel_id);
+    return it == channel_quality_.end() ? 48000u : it->second;
+}
+
 void ServerCore::broadcastChannelListUpdate() {
     if (!channel_mgr_) return;
 
@@ -1279,6 +1429,7 @@ void ServerCore::broadcastChannelListUpdate() {
         ci->set_id(ch.channel_id.value);
         ci->set_name(ch.channel_name);
         ci->set_parent_id(ch.parent_id.value);
+        ci->set_sample_rate(channelQuality(ch.channel_id.value));
         for (const auto& uid : ch.user_ids) {
             auto* ui = ci->add_users();
             ui->set_id(uid.value);
@@ -1473,6 +1624,66 @@ void ServerCore::stopKeyRotationTimer() {
         key_rotation_timer_->cancel();
         key_rotation_timer_.reset();
         NEVO_LOG_DEBUG("server", "Key rotation timer stopped");
+    }
+}
+
+void ServerCore::startVideoCallSweepTimer() {
+    if (!running_) return;
+
+    video_call_sweep_timer_ = std::make_unique<boost::asio::steady_timer>(io_ctx_);
+    video_call_sweep_timer_->expires_after(std::chrono::seconds(5));
+
+    video_call_sweep_timer_->async_wait([this](const boost::system::error_code& ec) {
+        if (ec || !running_) {
+            return;
+        }
+        sweepExpiredVideoCalls();
+        startVideoCallSweepTimer();
+    });
+}
+
+void ServerCore::stopVideoCallSweepTimer() {
+    if (video_call_sweep_timer_) {
+        video_call_sweep_timer_->cancel();
+        video_call_sweep_timer_.reset();
+    }
+}
+
+void ServerCore::sweepExpiredVideoCalls() {
+    constexpr auto kPendingTimeout = std::chrono::seconds(35);
+    std::vector<VideoCallInfo> expired;
+
+    {
+        std::lock_guard<std::mutex> lock(video_calls_mutex_);
+        const auto now = std::chrono::steady_clock::now();
+        for (auto it = video_calls_.begin(); it != video_calls_.end();) {
+            if (!it->second.accepted && now - it->second.created_at >= kPendingTimeout) {
+                expired.push_back(it->second);
+                if (video_relay_) {
+                    video_relay_->unregisterCall(it->first);
+                }
+                it = video_calls_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    for (const auto& call : expired) {
+        NEVO_LOG_INFO("server", "Video call timed out: call_id={}, caller={}, callee={}",
+                      call.call_id, call.caller.value, call.callee.value);
+
+        control::ControlMessage hangup;
+        auto* h = hangup.mutable_video_call_hangup();
+        h->set_call_id(call.call_id);
+        h->set_reason(static_cast<uint32_t>(video::VideoCallEndReason::Timeout));
+
+        if (auto caller = getClientSession(call.caller)) {
+            caller->sendControl(hangup, ControlMessageType::VideoCallHangup);
+        }
+        if (auto callee = getClientSession(call.callee)) {
+            callee->sendControl(hangup, ControlMessageType::VideoCallHangup);
+        }
     }
 }
 

@@ -3,6 +3,7 @@
 
 add_library(nevo_client
     src/ClientCore.cpp
+    src/ClientWireCodec.cpp
     src/AudioInput.cpp
     src/AudioOutput.cpp
     src/NetworkManager.cpp

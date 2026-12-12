@@ -58,4 +58,5 @@ message ChannelInfo {
     uint64 parent_id = 3;
     repeated ChannelInfo children = 4;
     repeated UserInfo users = 5;
+    uint32 sample_rate = 6;   // 48000 / 96000 / 144000 / 192000
 }

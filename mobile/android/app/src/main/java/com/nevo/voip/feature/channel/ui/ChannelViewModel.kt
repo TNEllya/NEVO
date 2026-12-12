@@ -14,6 +14,7 @@ import com.nevo.voip.core.model.ChannelInfo
 import com.nevo.voip.core.model.UserInfo
 import com.nevo.voip.feature.channel.data.ChannelRepository
 import com.nevo.voip.feature.connection.data.ConnectionRepository
+import com.nevo.voip.feature.voice.data.TargetSpeakerSettings
 import com.nevo.voip.feature.voice.data.VoiceEngine
 import com.nevo.voip.service.NevoAudioService
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -219,6 +220,16 @@ class ChannelViewModel @Inject constructor(
 
                 voiceEngine.setSessionKey(sessionKey)
                 voiceEngine.setServerInfo(host, udpPort)
+
+                // 「只收录我的声音」：开麦之前决定要不要让 TseStage 进链路。
+                // native 不接受嵌入（模型没随包）就保持关闭，别白加 21ms 延迟。
+                runCatching { TargetSpeakerSettings.apply(preferences, voiceEngine) }
+                    .onSuccess { result ->
+                        if (result.requested && !result.applied) {
+                            Log.w(TAG, "Target speaker requested but not applied: ${result.reason}")
+                        }
+                    }
+                    .onFailure { Log.w(TAG, "Target speaker settings apply failed", it) }
 
                 val micResult = voiceEngine.startMicrophone()
                 if (micResult.isFailure) {

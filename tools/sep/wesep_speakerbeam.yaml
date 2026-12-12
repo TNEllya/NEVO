@@ -1,0 +1,56 @@
+# WeSep / SpeakerBeam 最小训练配置（TSE 推理层接入位）
+#
+# 与客户端契约的关系：训练用 16 kHz、512 点窗 / 320 hop（20 ms），与
+# src/core/src/audio/dsp/Stft.cpp 的 STFT 同构；导出时由 tools/sep/export_wesep.py
+# 转成 spectrum + embed → mask 的流式 ONNX。
+#
+# 跑之前先按 README 把数据摆好；路径都写成相对 <data_root> 的形式。
+
+dataset: speakerbeam
+
+data:
+  data_root: /path/to/sep_data          # wav.scp / mix.scp / spk2utt 所在目录
+  train_scp: data/train/mix.scp         # 每行：<utt_id> <混合语音绝对路径> <机主参考音绝对路径>
+  val_scp:   data/val/mix.scp
+  sample_rate: 16000                    # 客户端 TseStage 桥接到 16 kHz，这里必须一致
+  chunk_seconds: 4                      # 训练片段长度；推理是流式逐帧，与长度无关
+  random_chunk: true
+  num_workers: 4
+
+# 声纹条件：注册时 192 维，用 ECAPA-TDNN 或 WeSep 自带的 speaker encoder
+speaker:
+  embed_dim: 192
+  encoder: ecapa                        # ecapa | resnet34 | campplus
+  pretrained: /path/to/ecapa.onnx       # 有就用，没有就联合训练（需要更多数据）
+
+model:
+  arch: speakerbeam                     # Conv-TasNet 骨干 + 说话人 FiLM 条件
+  n_fft: 512
+  hop_length: 320
+  win_length: 512
+  n_filters: 256
+  n_blocks: 8
+  n_repeats: 3
+  bn_chn: 256
+  hid_chn: 512
+  kernel_size: 3
+  stride: 1
+  dilations: [1, 2, 4, 8, 16, 32]
+  causal: true                          # 端上要流式，必须因果
+  condition: film                       # film | concat | sum
+
+train:
+  batch_size: 8
+  max_epochs: 60
+  lr: 0.0005
+  weight_decay: 0.00001
+  clip_grad_norm: 5.0
+  loss: si_snr                          # 与评测口径一致
+  grad_accumulate: 2
+  save_every: 5
+
+eval:
+  batch_size: 4
+  metrics: [si_sdr, si_sdri, pesq]
+  # 按说话人划分验证集：训练集里的人不能出现在验证集，否则 SI-SDRi 虚高 3~5 dB
+  split_by: speaker

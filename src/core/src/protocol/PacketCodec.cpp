@@ -467,6 +467,39 @@ bool decodeAdminAuthRequest(CustomWireReader& r, control::ControlMessage& msg) {
     return true;
 }
 
+bool decodeAdminAuthResponse(CustomWireReader& r, control::ControlMessage& msg) {
+    uint32_t result = 0;
+    if (!r.readU32(result)) return false;
+    std::string message;
+    if (!r.readString(message)) return false;
+    auto* resp = msg.mutable_admin_auth_response();
+    resp->set_result(static_cast<nevo::common::ResultCode>(result));
+    resp->set_message(message);
+    return true;
+}
+
+bool decodeSetChannelQualityRequest(CustomWireReader& r, control::ControlMessage& msg) {
+    auto* req = msg.mutable_set_channel_quality_request();
+    uint64_t id = 0;
+    if (!r.readU64(id)) return false;
+    req->set_channel_id(id);
+    uint32_t rate = 0;
+    if (!r.readU32(rate)) return false;
+    req->set_sample_rate(rate);
+    return true;
+}
+
+bool decodeSetChannelQualityResponse(CustomWireReader& r, control::ControlMessage& msg) {
+    uint32_t result = 0;
+    if (!r.readU32(result)) return false;
+    std::string message;
+    if (!r.readString(message)) return false;
+    auto* resp = msg.mutable_set_channel_quality_response();
+    resp->set_result(static_cast<nevo::common::ResultCode>(result));
+    resp->set_message(message);
+    return true;
+}
+
 bool decodeSetServerNameRequest(CustomWireReader& r, control::ControlMessage& msg) {
     std::string s;
     if (!r.readString(s)) return false;
@@ -635,6 +668,84 @@ bool decodeKeyRotationResponse(CustomWireReader& r, control::ControlMessage& msg
     return true;
 }
 
+// ---- 视频通话信令（case 80–83）----
+// 线格式与 Python nevo_wire.py serialize_video_call_* 严格一致。
+bool readVideoProfile(CustomWireReader& r, control::VideoProfile* profile) {
+    uint32_t codec = 0, width = 0, height = 0, fps = 0, bitrate = 0;
+    if (!r.readU32(codec) || !r.readU32(width) || !r.readU32(height) ||
+        !r.readU32(fps) || !r.readU32(bitrate)) {
+        return false;
+    }
+    profile->set_codec(codec);
+    profile->set_width(width);
+    profile->set_height(height);
+    profile->set_fps(fps);
+    profile->set_target_bitrate_kbps(bitrate);
+    return true;
+}
+
+bool decodeVideoCallRequest(CustomWireReader& r, control::ControlMessage& msg) {
+    auto* req = msg.mutable_video_call_request();
+    uint64_t caller_id = 0, callee_id = 0, call_id = 0;
+    if (!r.readU64(caller_id) || !r.readU64(callee_id) || !r.readU64(call_id)) {
+        return false;
+    }
+    if (!readVideoProfile(r, req->mutable_requested_profile())) {
+        return false;
+    }
+    req->set_caller_id(caller_id);
+    req->set_callee_id(callee_id);
+    req->set_call_id(call_id);
+    // 兼容旧客户端/旧服务端语义：target_user_id 表示被叫。
+    req->set_target_user_id(callee_id);
+    return true;
+}
+
+bool decodeVideoCallResponse(CustomWireReader& r, control::ControlMessage& msg) {
+    auto* resp = msg.mutable_video_call_response();
+    uint64_t call_id = 0;
+    bool accepted = false;
+    if (!r.readU64(call_id) || !r.readBool(accepted)) {
+        return false;
+    }
+    if (!readVideoProfile(r, resp->mutable_profile())) {
+        return false;
+    }
+    std::string reason;
+    if (!r.readString(reason)) {
+        return false;
+    }
+    resp->set_call_id(call_id);
+    resp->set_accepted(accepted);
+    resp->set_reason(reason);
+    return true;
+}
+
+bool decodeVideoCallHangup(CustomWireReader& r, control::ControlMessage& msg) {
+    auto* hangup = msg.mutable_video_call_hangup();
+    uint64_t call_id = 0;
+    uint32_t reason = 0;
+    if (!r.readU64(call_id) || !r.readU32(reason)) {
+        return false;
+    }
+    hangup->set_call_id(call_id);
+    hangup->set_reason(reason);
+    return true;
+}
+
+bool decodeVideoProfileUpdate(CustomWireReader& r, control::ControlMessage& msg) {
+    auto* update = msg.mutable_video_profile_update();
+    uint64_t call_id = 0;
+    if (!r.readU64(call_id)) {
+        return false;
+    }
+    if (!readVideoProfile(r, update->mutable_profile())) {
+        return false;
+    }
+    update->set_call_id(call_id);
+    return true;
+}
+
 using DecodeFunc = bool(*)(CustomWireReader&, control::ControlMessage&);
 
 static const std::unordered_map<uint32_t, DecodeFunc> CASE_DECODERS = {
@@ -648,6 +759,9 @@ static const std::unordered_map<uint32_t, DecodeFunc> CASE_DECODERS = {
     {36, decodeSpeakingState},
     {16, decodeUdpPingRequest},
     {20, decodeAdminAuthRequest},
+    {21, decodeAdminAuthResponse},
+    {72, decodeSetChannelQualityRequest},
+    {73, decodeSetChannelQualityResponse},
     {32, decodeSetServerNameRequest},
     {30, decodeChatSendRequest},
     {24, decodeKickUserRequest},
@@ -662,6 +776,10 @@ static const std::unordered_map<uint32_t, DecodeFunc> CASE_DECODERS = {
     {60, decodeScreenShareStart},
     {61, decodeScreenShareStop},
     {19, decodeKeyRotationResponse},
+    {80, decodeVideoCallRequest},
+    {81, decodeVideoCallResponse},
+    {82, decodeVideoCallHangup},
+    {83, decodeVideoProfileUpdate},
 };
 
 } // anonymous namespace
@@ -927,6 +1045,7 @@ static std::vector<uint8_t> encodeChannelInfo(const common::ChannelInfo& ch) {
     w.writeU64(ch.parent_id());
     w.writeRawVec(children_buf);
     w.writeRawVec(users_buf);
+    w.writeU32(ch.sample_rate());   // 额外追加：频道采样率（48000/96000/144000/192000）
     return w.take();
 }
 
@@ -1030,6 +1149,14 @@ std::vector<uint8_t> encodeChatBroadcast(const control::ControlMessage& msg) {
     return w.take();
 }
 
+std::vector<uint8_t> encodeSetChannelQualityResponse(const control::ControlMessage& msg) {
+    CustomWireWriter w;
+    const auto& resp = msg.set_channel_quality_response();
+    w.writeU32(static_cast<uint32_t>(resp.result()));
+    w.writeString(resp.message());
+    return w.take();
+}
+
 std::vector<uint8_t> encodeFileListResponse(const control::ControlMessage& msg) {
     CustomWireWriter w;
     const auto& resp = msg.file_list_response();
@@ -1099,6 +1226,65 @@ std::vector<uint8_t> encodeFileDownloadResponse(const control::ControlMessage& m
     return w.take();
 }
 
+// ---- 视频通话信令编码（case 80–83）----
+void writeVideoProfile(CustomWireWriter& w, const control::VideoProfile& profile) {
+    w.writeU32(profile.codec());
+    w.writeU32(profile.width());
+    w.writeU32(profile.height());
+    w.writeU32(profile.fps());
+    w.writeU32(profile.target_bitrate_kbps());
+}
+
+std::vector<uint8_t> encodeVideoCallRequest(const control::ControlMessage& msg) {
+    CustomWireWriter w;
+    const auto& req = msg.video_call_request();
+    const uint64_t caller_id = req.caller_id();
+    const uint64_t callee_id = req.callee_id() ? req.callee_id() : req.target_user_id();
+    w.writeU64(caller_id);
+    w.writeU64(callee_id);
+    w.writeU64(req.call_id());
+    if (req.has_requested_profile()) {
+        writeVideoProfile(w, req.requested_profile());
+    } else {
+        writeVideoProfile(w, control::VideoProfile());
+    }
+    return w.take();
+}
+
+std::vector<uint8_t> encodeVideoCallResponse(const control::ControlMessage& msg) {
+    CustomWireWriter w;
+    const auto& resp = msg.video_call_response();
+    w.writeU64(resp.call_id());
+    w.writeBool(resp.accepted());
+    if (resp.has_profile()) {
+        writeVideoProfile(w, resp.profile());
+    } else {
+        writeVideoProfile(w, control::VideoProfile());
+    }
+    w.writeString(resp.reason());
+    return w.take();
+}
+
+std::vector<uint8_t> encodeVideoCallHangup(const control::ControlMessage& msg) {
+    CustomWireWriter w;
+    const auto& hangup = msg.video_call_hangup();
+    w.writeU64(hangup.call_id());
+    w.writeU32(hangup.reason());
+    return w.take();
+}
+
+std::vector<uint8_t> encodeVideoProfileUpdate(const control::ControlMessage& msg) {
+    CustomWireWriter w;
+    const auto& update = msg.video_profile_update();
+    w.writeU64(update.call_id());
+    if (update.has_profile()) {
+        writeVideoProfile(w, update.profile());
+    } else {
+        writeVideoProfile(w, control::VideoProfile());
+    }
+    return w.take();
+}
+
 // ============================================================
 // C++ Protobuf case → Python wire format case
 //
@@ -1132,12 +1318,17 @@ static const std::unordered_map<int, EncodeFunc> CASE_ENCODERS = {
     {control::ControlMessage::kKeyRotationRequest,     encodeKeyRotationRequest},
     {control::ControlMessage::kKeyRotationResponse,    encodeKeyRotationResponse},
     {control::ControlMessage::kChatBroadcast,          encodeChatBroadcast},
+    {control::ControlMessage::kSetChannelQualityResponse, encodeSetChannelQualityResponse},
     {control::ControlMessage::kFileListResponse,        encodeFileListResponse},
     {control::ControlMessage::kFileUploadResponse,      encodeFileUploadResponse},
     {control::ControlMessage::kFileUploadChunkAck,      encodeFileUploadChunkAck},
     {control::ControlMessage::kFileDownloadResponse,    encodeFileDownloadResponse},
     {control::ControlMessage::kFileDeleteResponse,      encodeFileDeleteResponse},
     {control::ControlMessage::kScreenShareState,        encodeScreenShareState},
+    {control::ControlMessage::kVideoCallRequest,        encodeVideoCallRequest},
+    {control::ControlMessage::kVideoCallResponse,       encodeVideoCallResponse},
+    {control::ControlMessage::kVideoCallHangup,         encodeVideoCallHangup},
+    {control::ControlMessage::kVideoProfileUpdate,      encodeVideoProfileUpdate},
 };
 
 std::vector<uint8_t> encodeCustomWirePayload(const control::ControlMessage& msg) {

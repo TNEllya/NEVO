@@ -26,6 +26,7 @@
 #include "nevo/core/audio/AudioEngine.h"
 #include "nevo/core/audio/JitterBuffer.h"
 #include "nevo/core/audio/AudioMixer.h"
+#include "nevo/core/audio/TseStage.h"
 #include "nevo/core/common/Logger.h"
 
 #include <miniaudio.h>
@@ -787,6 +788,21 @@ void AudioEngine::processEncodeCycle() {
         }
 
         // ----------------------------------------------------------
+        // Step 1.5: 目标说话人提取（只收录机主声音）
+        //   关闭时整段跳过，编码链与原来完全一致（零额外延迟）
+        // ----------------------------------------------------------
+        if (tse_enabled_.load(std::memory_order_relaxed)) {
+            std::lock_guard<std::mutex> lock(tse_mutex_);
+            if (tse_stage_ && tse_stage_->enabled()) {
+                if (tse_scratch_.size() < frames_to_encode) {
+                    tse_scratch_.resize(frames_to_encode);
+                }
+                tse_stage_->process(pcm_to_encode, tse_scratch_.data(), frames_to_encode);
+                pcm_to_encode = tse_scratch_.data();
+            }
+        }
+
+        // ----------------------------------------------------------
         // Step 2: VAD 检测
         // ----------------------------------------------------------
         const bool opus_vad = encoder_->lastFrameHadVoice();
@@ -1126,14 +1142,67 @@ void AudioEngine::setPacketLossPerc(int32_t percentage) {
 void AudioEngine::setNoiseSuppressionEnabled(bool enabled) {
     noise_suppression_enabled_.store(enabled, std::memory_order_relaxed);
     NEVO_LOG_DEBUG("audio", "Noise suppression {}", enabled ? "enabled" : "disabled");
-}
-
-bool AudioEngine::isNoiseSuppressionAvailable() const {
+}bool AudioEngine::isNoiseSuppressionAvailable() const {
 #ifdef NEVO_HAS_RNNOISE
     return true;
 #else
     return false;
 #endif
+}
+
+// ============================================================
+// 目标说话人提取（TSE）
+// ============================================================
+
+void AudioEngine::setTargetSpeakerEnabled(bool enabled) {
+    std::lock_guard<std::mutex> lock(tse_mutex_);
+
+    if (enabled && !tse_stage_) {
+        // 首次启用时才创建：关闭状态下不进 DSP，也不付 21ms 延迟
+        TseStage::Config stage_config;
+        stage_config.input_rate = kOpusSampleRate;
+        stage_config.enabled = true;
+        stage_config.tse = config_.tse_config;
+        stage_config.tse.sample_rate = 16000;
+        tse_stage_ = std::make_unique<TseStage>(stage_config);
+        NEVO_LOG_INFO("audio", "TSE stage created (latency {} samples / {} ms)",
+                      tse_stage_->latencySamples(),
+                      tse_stage_->latencySamples() * 1000 / kOpusSampleRate);
+    }
+
+    if (tse_stage_) {
+        tse_stage_->setEnabled(enabled);
+    }
+    tse_enabled_.store(enabled && tse_stage_ != nullptr, std::memory_order_relaxed);
+    NEVO_LOG_INFO("audio", "Target speaker extraction {}", enabled ? "enabled" : "disabled");
+}
+
+bool AudioEngine::targetSpeakerEnabled() const {
+    return tse_enabled_.load(std::memory_order_relaxed);
+}
+
+void AudioEngine::setTseMaskProvider(TseMaskProvider* provider) {
+    std::lock_guard<std::mutex> lock(tse_mutex_);
+    tse_provider_ = provider;
+    if (tse_stage_) {
+        tse_stage_->setProvider(provider);
+    }
+    NEVO_LOG_INFO("audio", "TSE mask provider {}", provider ? "installed" : "cleared");
+}
+
+bool AudioEngine::setSpeakerEmbedding(const float* embedding, uint32_t dim) {
+    std::lock_guard<std::mutex> lock(tse_mutex_);
+    if (!tse_provider_ || !embedding || dim == 0) return false;
+    return tse_provider_->setEmbedding(embedding, dim);
+}
+
+uint32_t AudioEngine::tseLatencySamples() const {
+    return targetSpeakerEnabled() ? TseStage::kLatencySamples : 0;
+}
+
+TseProcessor::Stats AudioEngine::tseStats() const {
+    if (!tse_stage_) return {};
+    return tse_stage_->tseStats();
 }
 
 void AudioEngine::setVadSensitivity(int sensitivity) {

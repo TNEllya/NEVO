@@ -1,4 +1,13 @@
 # Build artifacts
+# Build trees and local scratch
+build-vs18/
+build-qt/
+build_test/
+dist_server_manager/
+build_server_manager/
+test/
+.tmp/
+backup/
 build/
 cmake-build-*/
 dist/

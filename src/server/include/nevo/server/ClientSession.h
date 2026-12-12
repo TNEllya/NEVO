@@ -370,6 +370,7 @@ private:
      * @param request_id 请求 ID
      */
     void handleSetServerName(const control::ControlMessage& msg, uint32_t request_id);
+    void handleSetChannelQuality(const control::ControlMessage& msg, uint32_t request_id);
 
     void handleFileListRequest(const control::ControlMessage& msg, uint32_t request_id);
     void handleFileUploadRequest(const control::ControlMessage& msg, uint32_t request_id);
@@ -379,6 +380,13 @@ private:
 
     void handleScreenShareStart(const control::ControlMessage& msg, uint32_t request_id);
     void handleScreenShareStop(const control::ControlMessage& msg, uint32_t request_id);
+
+    void handleVideoCallRequest(const control::ControlMessage& msg, uint32_t request_id);
+    void handleVideoCallResponse(const control::ControlMessage& msg, uint32_t request_id);
+    void handleVideoCallHangup(const control::ControlMessage& msg, uint32_t request_id);
+    void handleVideoProfileUpdate(const control::ControlMessage& msg, uint32_t request_id);
+    void sendVideoCallRejection(uint64_t call_id, const std::string& reason,
+                                uint32_t request_id);
 
     // ============================================================
     // 成员变量

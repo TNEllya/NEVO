@@ -205,7 +205,9 @@ class NevoClient:
         self._ping_timer: Optional[threading.Timer] = None
 
         # 一对一视频通话状态
-        self._video_call_lock = threading.Lock()
+        # RLock: _handle_video_call_response 在持锁时调用
+        # _set_video_call_state（内部再次获取此锁），普通 Lock 会死锁。
+        self._video_call_lock = threading.RLock()
         self._video_call_state = VideoCallState.Idle
         self._current_call_id: int = 0
         self._call_peer_id: int = 0
@@ -1264,6 +1266,17 @@ class NevoClient:
             self._send_message(WireMessageType.VIDEO_CALL_RESPONSE, msg)
             if not accepted:
                 self._reset_video_call_state(reason=2)
+            else:
+                # 被叫接听后，服务端只把 Response 转发给主叫；被叫需要
+                # 本地触发 established，否则 V3/PyQt 不会进入通话页。
+                if self.on_video_call_established:
+                    try:
+                        self.on_video_call_established(
+                            call_id, self._call_peer_id,
+                            self._negotiated_profile or VideoProfile(),
+                        )
+                    except Exception:
+                        traceback.print_exc()
             return True
         except Exception as e:
             logger.debug("[VIDEO_CALL] send_video_call_response failed: %s", e)

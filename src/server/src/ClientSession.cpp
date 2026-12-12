@@ -1,4 +1,4 @@
-/**
+﻿/**
  * @file ClientSession.cpp
  * @brief 客户端会话实现
  *
@@ -13,6 +13,7 @@
 #include "nevo/core/model/Permission.h"
 #include "nevo/core/common/Logger.h"
 #include "nevo/core/protocol/PacketCodec.h"
+#include "nevo/core/video/VideoTypes.h"
 #include "nevo/network/TcpVoiceTunnel.h"
 
 #include <filesystem>
@@ -421,6 +422,8 @@ void ClientSession::handleControlMessage(std::vector<uint8_t> data,
         handleChatSend(msg, request_id);
     } else if (msg.has_set_server_name_request()) {
         handleSetServerName(msg, request_id);
+    } else if (msg.has_set_channel_quality_request()) {
+        handleSetChannelQuality(msg, request_id);
     } else if (msg.has_file_list_request()) {
         handleFileListRequest(msg, request_id);
     } else if (msg.has_file_upload_request()) {
@@ -435,6 +438,14 @@ void ClientSession::handleControlMessage(std::vector<uint8_t> data,
         handleScreenShareStart(msg, request_id);
     } else if (msg.has_screen_share_stop()) {
         handleScreenShareStop(msg, request_id);
+    } else if (msg.has_video_call_request()) {
+        handleVideoCallRequest(msg, request_id);
+    } else if (msg.has_video_call_response()) {
+        handleVideoCallResponse(msg, request_id);
+    } else if (msg.has_video_call_hangup()) {
+        handleVideoCallHangup(msg, request_id);
+    } else if (msg.has_video_profile_update()) {
+        handleVideoProfileUpdate(msg, request_id);
     } else {
         NEVO_LOG_WARN("server", "Received ControlMessage with unknown payload type");
     }
@@ -1389,6 +1400,33 @@ void ClientSession::handleAdminAuth(const control::ControlMessage& msg, uint32_t
     sendControl(response, ControlMessageType::AdminAuthResponse, request_id);
 }
 
+void ClientSession::handleSetChannelQuality(const control::ControlMessage& msg, uint32_t request_id) {
+    if (!msg.has_set_channel_quality_request()) {
+        return;
+    }
+    const auto& req = msg.set_channel_quality_request();
+    const uint32_t rate = req.sample_rate();
+    control::ControlMessage response;
+    auto* resp = response.mutable_set_channel_quality_response();
+    if (!server_core_) {
+        resp->set_result(nevo::common::ResultCode::ERROR_UNKNOWN);
+        resp->set_message("Server core not available");
+    } else if (user_.groupId() != GROUP_ADMIN) {
+        resp->set_result(nevo::common::ResultCode::ERROR_PERMISSION_DENIED);
+        resp->set_message("Permission denied: admin required");
+    } else if (rate != 48000 && rate != 96000 && rate != 144000 && rate != 192000) {
+        resp->set_result(nevo::common::ResultCode::ERROR_INVALID_REQUEST);
+        resp->set_message("sample_rate must be 48000/96000/144000/192000");
+    } else {
+        server_core_->setChannelQuality(req.channel_id(), rate);
+        resp->set_result(nevo::common::ResultCode::OK);
+        resp->set_message("Channel sample rate updated");
+        NEVO_LOG_INFO("server", "Admin {} set channel {} sample rate to {} Hz",
+                      user_.username(), req.channel_id(), rate);
+    }
+    sendControl(response, ControlMessageType::SetChannelQualityResponse, request_id);
+}
+
 void ClientSession::handleSetServerName(const control::ControlMessage& msg, uint32_t request_id) {
     if (!msg.has_set_server_name_request()) {
         return;
@@ -1933,6 +1971,168 @@ void ClientSession::handleScreenShareStop(const control::ControlMessage& msg, ui
     if (server_core_) {
         server_core_->broadcastScreenShareState(
             user_.id(), false, 0, "", 0, 0);
+    }
+}
+
+// ============================================================
+// 1v1 视频通话信令
+// ============================================================
+
+void ClientSession::sendVideoCallRejection(uint64_t call_id,
+                                           const std::string& reason,
+                                           uint32_t request_id) {
+    control::ControlMessage response;
+    auto* r = response.mutable_video_call_response();
+    r->set_call_id(call_id);
+    r->set_accepted(false);
+    r->set_reason(reason);
+    sendControl(response, ControlMessageType::VideoCallResponse, request_id);
+}
+
+void ClientSession::handleVideoCallRequest(const control::ControlMessage& msg, uint32_t request_id) {
+    if (!msg.has_video_call_request()) return;
+    const auto& req = msg.video_call_request();
+
+    const UserId caller = user_.id();
+    // caller_id 由自定义线格式携带；旧客户端只填 target_user_id。
+    if (req.caller_id() != 0 && req.caller_id() != caller.value) {
+        NEVO_LOG_WARN("server", "VideoCallRequest caller_id={} != session user={}, dropping",
+                      req.caller_id(), caller.value);
+        return;
+    }
+
+    const UserId callee(req.callee_id() != 0 ? req.callee_id() : req.target_user_id());
+    const uint64_t call_id = req.call_id();
+
+    if (call_id == 0 || !callee || callee == caller) {
+        sendVideoCallRejection(call_id, "invalid_target", request_id);
+        return;
+    }
+
+    if (!server_core_) {
+        sendVideoCallRejection(call_id, "server_error", request_id);
+        return;
+    }
+
+    auto callee_session = server_core_->getClientSession(callee);
+    if (!callee_session) {
+        sendVideoCallRejection(call_id, "offline", request_id);
+        return;
+    }
+
+    const auto result = server_core_->createVideoCall(call_id, caller, callee);
+    switch (result) {
+        case VideoCallCreateResult::Ok:
+            break;
+        case VideoCallCreateResult::AlreadyExists:
+            sendVideoCallRejection(call_id, "duplicate", request_id);
+            return;
+        case VideoCallCreateResult::CallerBusy:
+        case VideoCallCreateResult::CalleeBusy:
+            sendVideoCallRejection(call_id, "busy", request_id);
+            return;
+        case VideoCallCreateResult::InvalidTarget:
+        default:
+            sendVideoCallRejection(call_id, "invalid_target", request_id);
+            return;
+    }
+
+    control::ControlMessage forward;
+    auto* f = forward.mutable_video_call_request();
+    f->set_call_id(call_id);
+    f->set_caller_id(caller.value);
+    f->set_callee_id(callee.value);
+    // 兼容旧客户端把 target_user_id 当作主叫 ID 的行为
+    f->set_target_user_id(caller.value);
+    if (req.has_requested_profile()) {
+        *f->mutable_requested_profile() = req.requested_profile();
+        auto* cap = f->add_capabilities();
+        cap->set_codec(req.requested_profile().codec());
+        cap->set_max_width(req.requested_profile().width());
+        cap->set_max_height(req.requested_profile().height());
+        cap->set_max_fps(req.requested_profile().fps());
+    }
+
+    callee_session->sendControl(forward, ControlMessageType::VideoCallRequest, request_id);
+    NEVO_LOG_INFO("server", "VideoCallRequest forwarded: call_id={}, caller={}, callee={}",
+                  call_id, caller.value, callee.value);
+}
+
+void ClientSession::handleVideoCallResponse(const control::ControlMessage& msg, uint32_t request_id) {
+    if (!msg.has_video_call_response()) return;
+    const auto& response = msg.video_call_response();
+    if (!server_core_) return;
+
+    const uint64_t call_id = response.call_id();
+    auto call = server_core_->getVideoCall(call_id);
+    if (!call) {
+        NEVO_LOG_WARN("server", "VideoCallResponse for unknown call_id={}, dropping", call_id);
+        return;
+    }
+    if (call->callee != user_.id()) {
+        NEVO_LOG_WARN("server", "VideoCallResponse call_id={} from non-callee user={}, dropping",
+                      call_id, user_.id().value);
+        return;
+    }
+
+    if (response.accepted()) {
+        if (!server_core_->acceptVideoCall(call_id, user_.id())) {
+            NEVO_LOG_WARN("server", "VideoCallResponse accept failed for call_id={}", call_id);
+            return;
+        }
+    } else {
+        if (!server_core_->endVideoCall(call_id, user_.id())) {
+            return;
+        }
+    }
+
+    auto caller_session = server_core_->getClientSession(call->caller);
+    if (caller_session) {
+        caller_session->sendControl(msg, ControlMessageType::VideoCallResponse, request_id);
+        NEVO_LOG_INFO("server", "VideoCallResponse forwarded: call_id={}, accepted={}, reason='{}'",
+                      call_id, response.accepted(), response.reason());
+    }
+}
+
+void ClientSession::handleVideoCallHangup(const control::ControlMessage& msg, uint32_t request_id) {
+    if (!msg.has_video_call_hangup()) return;
+    if (!server_core_) return;
+
+    const auto& hangup = msg.video_call_hangup();
+    auto call = server_core_->endVideoCall(hangup.call_id(), user_.id());
+    if (!call) {
+        NEVO_LOG_WARN("server", "VideoCallHangup for unknown/unauthorized call_id={}, user={}",
+                      hangup.call_id(), user_.id().value);
+        return;
+    }
+
+    const UserId peer = (call->caller == user_.id()) ? call->callee : call->caller;
+    if (auto peer_session = server_core_->getClientSession(peer)) {
+        peer_session->sendControl(msg, ControlMessageType::VideoCallHangup, request_id);
+    }
+    NEVO_LOG_INFO("server", "VideoCallHangup forwarded: call_id={}, by={}, reason={}",
+                  hangup.call_id(), user_.id().value, hangup.reason());
+}
+
+void ClientSession::handleVideoProfileUpdate(const control::ControlMessage& msg, uint32_t request_id) {
+    if (!msg.has_video_profile_update()) return;
+    if (!server_core_) return;
+
+    const auto& update = msg.video_profile_update();
+    auto call = server_core_->getVideoCall(update.call_id());
+    if (!call || !call->accepted) {
+        NEVO_LOG_WARN("server", "VideoProfileUpdate for inactive call_id={}, dropping", update.call_id());
+        return;
+    }
+    if (call->caller != user_.id() && call->callee != user_.id()) {
+        NEVO_LOG_WARN("server", "VideoProfileUpdate from non-participant user={}, call_id={}, dropping",
+                      user_.id().value, update.call_id());
+        return;
+    }
+
+    const UserId peer = (call->caller == user_.id()) ? call->callee : call->caller;
+    if (auto peer_session = server_core_->getClientSession(peer)) {
+        peer_session->sendControl(msg, ControlMessageType::VideoCallProfileUpdate, request_id);
     }
 }
 

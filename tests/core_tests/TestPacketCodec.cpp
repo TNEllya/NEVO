@@ -634,6 +634,127 @@ TEST(PacketCodecInteropTest, DecodePythonFileChunkMessagesGolden) {
     }
 }
 
+// ============================================================
+// 视频通话信令（case 80–83）自定义线格式
+// ============================================================
+
+namespace {
+void appendU32LE(std::vector<uint8_t>& out, uint32_t v) {
+    for (int i = 0; i < 4; ++i) out.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xFF));
+}
+void appendU64LE(std::vector<uint8_t>& out, uint64_t v) {
+    for (int i = 0; i < 8; ++i) out.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xFF));
+}
+void appendProfileLE(std::vector<uint8_t>& out, uint32_t codec, uint32_t w,
+                     uint32_t h, uint32_t fps, uint32_t bitrate) {
+    appendU32LE(out, codec);
+    appendU32LE(out, w);
+    appendU32LE(out, h);
+    appendU32LE(out, fps);
+    appendU32LE(out, bitrate);
+}
+}  // namespace
+
+TEST(PacketCodecVideoCallTest, RequestWireLayoutMatchesPython) {
+    control::ControlMessage msg;
+    auto* req = msg.mutable_video_call_request();
+    req->set_caller_id(0x0102030405060708ull);
+    req->set_callee_id(0x1112131415161718ull);
+    req->set_call_id(0x2122232425262728ull);
+    auto* profile = req->mutable_requested_profile();
+    profile->set_codec(1);
+    profile->set_width(1280);
+    profile->set_height(720);
+    profile->set_fps(30);
+    profile->set_target_bitrate_kbps(1500);
+
+    auto wire = encodeCustomWirePayload(msg);
+    std::vector<uint8_t> expected;
+    appendU32LE(expected, 80);   // case
+    appendU32LE(expected, 44);   // inner length: 3*u64 + 5*u32
+    appendU64LE(expected, req->caller_id());
+    appendU64LE(expected, req->callee_id());
+    appendU64LE(expected, req->call_id());
+    appendProfileLE(expected, 1, 1280, 720, 30, 1500);
+    EXPECT_EQ(wire, expected);
+
+    auto decoded = decodeCustomWirePayload(wire.data(), static_cast<uint32_t>(wire.size()));
+    ASSERT_TRUE(decoded.has_value());
+    const auto& d = decoded->video_call_request();
+    EXPECT_EQ(d.caller_id(), req->caller_id());
+    EXPECT_EQ(d.callee_id(), req->callee_id());
+    EXPECT_EQ(d.call_id(), req->call_id());
+    EXPECT_EQ(d.target_user_id(), req->callee_id());
+    EXPECT_EQ(d.requested_profile().codec(), 1u);
+    EXPECT_EQ(d.requested_profile().width(), 1280u);
+    EXPECT_EQ(d.requested_profile().height(), 720u);
+    EXPECT_EQ(d.requested_profile().fps(), 30u);
+    EXPECT_EQ(d.requested_profile().target_bitrate_kbps(), 1500u);
+}
+
+TEST(PacketCodecVideoCallTest, ResponseHangupAndProfileUpdateRoundTrip) {
+    {
+        control::ControlMessage msg;
+        auto* resp = msg.mutable_video_call_response();
+        resp->set_call_id(42);
+        resp->set_accepted(true);
+        resp->set_reason("ok");
+        auto* p = resp->mutable_profile();
+        p->set_codec(1); p->set_width(640); p->set_height(480);
+        p->set_fps(24); p->set_target_bitrate_kbps(800);
+
+        auto wire = encodeCustomWirePayload(msg);
+        ASSERT_EQ(wire.size(), 43u);  // 8 + 8+1+20+4+2
+        auto decoded = decodeCustomWirePayload(wire.data(), static_cast<uint32_t>(wire.size()));
+        ASSERT_TRUE(decoded.has_value());
+        const auto& d = decoded->video_call_response();
+        EXPECT_EQ(d.call_id(), 42u);
+        EXPECT_TRUE(d.accepted());
+        EXPECT_EQ(d.reason(), "ok");
+        EXPECT_EQ(d.profile().width(), 640u);
+    }
+    {
+        control::ControlMessage msg;
+        auto* h = msg.mutable_video_call_hangup();
+        h->set_call_id(43);
+        h->set_reason(4);
+        auto wire = encodeCustomWirePayload(msg);
+        ASSERT_EQ(wire.size(), 20u);
+        auto decoded = decodeCustomWirePayload(wire.data(), static_cast<uint32_t>(wire.size()));
+        ASSERT_TRUE(decoded.has_value());
+        EXPECT_EQ(decoded->video_call_hangup().call_id(), 43u);
+        EXPECT_EQ(decoded->video_call_hangup().reason(), 4u);
+    }
+    {
+        control::ControlMessage msg;
+        auto* u = msg.mutable_video_profile_update();
+        u->set_call_id(44);
+        u->mutable_profile()->set_codec(1);
+        u->mutable_profile()->set_width(1920);
+        u->mutable_profile()->set_height(1080);
+        u->mutable_profile()->set_fps(60);
+        u->mutable_profile()->set_target_bitrate_kbps(4000);
+        auto wire = encodeCustomWirePayload(msg);
+        ASSERT_EQ(wire.size(), 36u);
+        auto decoded = decodeCustomWirePayload(wire.data(), static_cast<uint32_t>(wire.size()));
+        ASSERT_TRUE(decoded.has_value());
+        EXPECT_EQ(decoded->video_profile_update().call_id(), 44u);
+        EXPECT_EQ(decoded->video_profile_update().profile().height(), 1080u);
+    }
+}
+
+TEST(PacketCodecVideoCallTest, RequestFallsBackToTargetUserIdForCallee) {
+    control::ControlMessage msg;
+    auto* req = msg.mutable_video_call_request();
+    req->set_target_user_id(77);
+    req->set_call_id(5);
+    auto wire = encodeCustomWirePayload(msg);
+    auto decoded = decodeCustomWirePayload(wire.data(), static_cast<uint32_t>(wire.size()));
+    ASSERT_TRUE(decoded.has_value());
+    EXPECT_EQ(decoded->video_call_request().callee_id(), 77u);
+    EXPECT_EQ(decoded->video_call_request().target_user_id(), 77u);
+}
+
 TEST(PacketCodecInteropTest, EncodeFileChunkMessagesMatchesPythonGolden) {
     // 45 FileUploadChunkAck: u64 file_id, u32 chunk_index, u32 result
     {

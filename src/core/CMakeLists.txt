@@ -19,6 +19,12 @@ add_library(nevo_core
     src/audio/AudioMixer.cpp
     src/audio/Resampler.cpp
     src/audio/AudioEngine.cpp
+    # audio / dsp（TSE 前端，纯逻辑无外部依赖）
+    src/audio/dsp/Fft.cpp
+    src/audio/dsp/Stft.cpp
+    src/audio/dsp/SoftGate.cpp
+    src/audio/TseProcessor.cpp
+    src/audio/TseStage.cpp
     # video
     src/video/VideoTypes.cpp
     # protobuf generated

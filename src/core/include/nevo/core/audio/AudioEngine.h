@@ -50,6 +50,7 @@
 #include "nevo/core/audio/VoiceActivity.h"
 #include "nevo/core/audio/AudioMemoryPool.h"
 #include "nevo/core/audio/Resampler.h"
+#include "nevo/core/audio/TseProcessor.h"
 
 #ifdef NEVO_HAS_RNNOISE
 #include <rnnoise.h>
@@ -63,6 +64,7 @@ namespace nevo {
 // 完整头文件在 AudioEngine.cpp 中 include
 class JitterBuffer;
 class AudioMixer;
+class TseStage;
 
 // ============================================================
 // 常量定义
@@ -124,6 +126,11 @@ public:
         // 音量
         float input_gain = 1.0f;        // 输入增益（0.0~2.0）
         float output_volume = 1.0f;     // 输出音量（0.0~1.0）
+
+        // 目标说话人提取（只收录机主声音）
+        // 关闭时编码链与原来完全一致（零额外延迟）；开启后增加 21ms 延迟
+        bool tse_enabled = false;
+        TseProcessor::Config tse_config;
     };
 
     AudioEngine();
@@ -234,6 +241,32 @@ public:
 
     /// 获取当前输出音量
     float outputVolume() const;
+
+    // ============================================================
+    // 目标说话人提取（TSE，只收录机主声音）
+    // ============================================================
+
+    /// 开关「只收录我的声音」
+    /// @param enabled true=启用（编码链增加 21ms 延迟）；false=直通（零额外延迟）
+    /// @note 从 UI 线程调用；编码线程在帧边界生效，切换会带来一次短促的相位跳变
+    void setTargetSpeakerEnabled(bool enabled);
+
+    /// 当前是否启用
+    bool targetSpeakerEnabled() const;
+
+    /// 注入掩码估计后端（ONNX Runtime 实现）。nullptr = 恒等掩码（直通）
+    /// @note 必须在启用前或暂停时调用；TSE 关闭时调用立即生效
+    void setTseMaskProvider(TseMaskProvider* provider);
+
+    /// 更新机主声纹嵌入（重注册/换人时调用），转发给后端
+    /// @return 后端是否接受；无后端时返回 false
+    bool setSpeakerEmbedding(const float* embedding, uint32_t dim);
+
+    /// TSE 链路固定延迟（48kHz 样本数）：关闭时 0，启用时 1008（21ms）
+    uint32_t tseLatencySamples() const;
+
+    /// TSE 处理统计（编码线程写入，UI 线程只读快照）
+    TseProcessor::Stats tseStats() const;
 
     // ============================================================
     // 设备管理（主线程调用）
@@ -418,6 +451,13 @@ private:
     std::unique_ptr<Resampler> input_resampler_;
     // 输出端重采样器：48kHz → 设备采样率（如 48kHz → 蓝牙 16kHz）
     std::unique_ptr<Resampler> output_resampler_;
+
+    // --- TSE（目标说话人提取）---
+    std::unique_ptr<TseStage> tse_stage_;         ///< 启用时创建；关闭时为 nullptr
+    std::atomic<bool> tse_enabled_{false};        ///< 编码线程每帧读取
+    std::mutex tse_mutex_;                        ///< 保护 tse_stage_ 的创建/替换
+    std::vector<float> tse_scratch_;              ///< 编码线程使用的输出缓冲
+    TseMaskProvider* tse_provider_ = nullptr;     ///< 非拥有；由调用方保证生命周期
 
     // --- Lock-free 队列 ---
 #ifdef NEVO_HAS_BOOST

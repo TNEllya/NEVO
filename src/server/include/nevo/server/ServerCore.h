@@ -108,6 +108,24 @@ struct ServerStatusSnapshot {
     std::string ipv6_address;                          ///< Local IPv6 address
 };
 
+/// 1v1 视频通话的服务器端状态（仅信令/媒体路由用）
+struct VideoCallInfo {
+    uint64_t call_id = 0;
+    UserId caller;
+    UserId callee;
+    bool accepted = false;
+    std::chrono::steady_clock::time_point created_at;
+};
+
+/// createVideoCall 的失败原因
+enum class VideoCallCreateResult {
+    Ok,
+    InvalidTarget,
+    AlreadyExists,
+    CallerBusy,
+    CalleeBusy,
+};
+
 // ============================================================
 // ServerCore class
 // ============================================================
@@ -396,6 +414,11 @@ public:
      * (create, delete, rename, user join/leave).
      */
     void broadcastChannelListUpdate();
+
+    /// 设置频道采样率（仅管理员；保存后在 channel list 广播中下发）
+    void setChannelQuality(uint64_t channel_id, uint32_t sample_rate);
+    /// 读取频道采样率（未设置时返回 48000）
+    uint32_t channelQuality(uint64_t channel_id) const;
     void broadcastScreenShareState(UserId sharer_id, bool is_sharing,
                                    int source_type, const std::string& source_name,
                                    int width, int height);
@@ -472,6 +495,25 @@ public:
      * @return Client session, nullptr if not found
      */
     std::shared_ptr<ClientSession> getClientSession(UserId user_id);
+
+    // ============================================================
+    // 1v1 视频通话信令注册表
+    // ============================================================
+
+    /// 登记一个 pending 通话；同一用户同时只能参与一个通话
+    VideoCallCreateResult createVideoCall(uint64_t call_id, UserId caller, UserId callee);
+
+    /// 查询通话（不存在返回 nullopt）
+    std::optional<VideoCallInfo> getVideoCall(uint64_t call_id) const;
+
+    /// 被叫接受通话：标记 accepted 并向 VideoRelay 登记双方
+    bool acceptVideoCall(uint64_t call_id, UserId callee);
+
+    /// 结束通话：仅参与者可结束；返回被移除的通话信息
+    std::optional<VideoCallInfo> endVideoCall(uint64_t call_id, UserId requester);
+
+    /// 用户断线：移除其参与的所有通话并返回（由调用方发送 PeerDisconnected）
+    std::vector<VideoCallInfo> removeVideoCallsForUser(UserId user_id);
 
     // ============================================================
     // 管理员管理
@@ -577,6 +619,11 @@ private:
      */
     void stopKeyRotationTimer();
 
+    /// 启动/停止 pending 视频通话超时清理定时器
+    void startVideoCallSweepTimer();
+    void stopVideoCallSweepTimer();
+    void sweepExpiredVideoCalls();
+
     // ============================================================
     // Member variables
     // ============================================================
@@ -600,6 +647,9 @@ private:
     std::shared_ptr<Database> db_;
 
     /// Channel manager
+    mutable std::mutex channel_quality_mutex_;
+    std::unordered_map<uint64_t, uint32_t> channel_quality_;
+
     std::shared_ptr<ChannelManager> channel_mgr_;
 
     /// Permission manager
@@ -676,6 +726,11 @@ private:
 
     /// Key rotation timer
     std::unique_ptr<boost::asio::steady_timer> key_rotation_timer_;
+
+    /// 1v1 视频通话注册表（独立锁，不嵌套 sessions_mutex_）
+    mutable std::mutex video_calls_mutex_;
+    std::unordered_map<uint64_t, VideoCallInfo> video_calls_;
+    std::unique_ptr<boost::asio::steady_timer> video_call_sweep_timer_;
 
     /// Key epoch counter (incremented on each rotation)
     uint64_t key_epoch_ = 0;

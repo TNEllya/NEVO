@@ -162,11 +162,29 @@ t-log/
 
 # PyInstaller 打包产物
 src/server/gui_python/dist/
-webclient/dist/
-webclient/build_pyinstaller/
 
 # ZCode 工具会话文件
 .zcode/
 
 # WorkBuddy 工具本地数据（项目记忆等）
 .workbuddy/
+
+# TSE ģ��Ȩ�أ�����⣬����/����ʱ�������ɣ�
+tools/tse_model/**/*.onnx
+tools/tse_model/web_bench/model.onnx
+
+# ģ��Ȩ�ز���⣨������������赥��ȷ�ϣ�
+
+
+# Qt 客户端构建与截图
+build-vs18/
+build-qt/
+client-qt/screenshots/
+
+# 旧 Electron 客户端源码快照（仅本地保留，不入库）
+backup/
+
+
+# 发布产物（ZIP / NSIS 安装包）
+dist/
+installer-out/

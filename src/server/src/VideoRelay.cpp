@@ -116,11 +116,12 @@ void VideoRelay::relayVideoPacket(const uint8_t* data, uint32_t size,
 
     const UserId header_sender_id(header.sender_id());
     const ChannelId packet_channel(header.channel_id());
+    const uint64_t call_id = header.call_id();
     const bool tcp_path = static_cast<bool>(known_sender_id);
 
-    NEVO_LOG_INFO("video_relay", "RX pkt: sender_id={}, channel_id={}, frame_type={}, "
+    NEVO_LOG_INFO("video_relay", "RX pkt: sender_id={}, channel_id={}, call_id={}, frame_type={}, "
                   "size={}, header_size={}, tcp={}, addr={}:{}",
-                  header_sender_id.value, packet_channel.value, header.frame_type(),
+                  header_sender_id.value, packet_channel.value, call_id, header.frame_type(),
                   size, header_size, tcp_path ? 1 : 0,
                   sender.address().to_string(), sender.port());
 
@@ -148,6 +149,14 @@ void VideoRelay::relayVideoPacket(const uint8_t* data, uint32_t size,
                 sender_resolved = true;
             }
 
+            // 1v1 通话：发送者必须是该 call 的参与者（fail-closed）
+            if (call_id != 0 && !isCallParticipantLocked(call_id, sender_id)) {
+                NEVO_LOG_WARN("video_relay", "RX pkt (tcp): user={} is not a participant of call={}, dropping",
+                              sender_id.value, call_id);
+                ++packets_dropped_;
+                return;
+            }
+
             sender_channel = packet_channel;
             if (!sender_channel) {
                 auto it = client_map_.find(sender_id);
@@ -160,15 +169,16 @@ void VideoRelay::relayVideoPacket(const uint8_t* data, uint32_t size,
                     sender_channel = ch->id();
                 }
             }
-            if (!sender_channel) {
+            // call_id != 0 时媒体按通话参与者路由，允许跨频道/无频道
+            if (!sender_channel && call_id == 0) {
                 NEVO_LOG_WARN("video_relay", "RX pkt (tcp): cannot determine channel for user={}, dropping",
                               sender_id.value);
                 ++packets_dropped_;
                 return;
             }
 
-            // ---- 频道成员校验（防跨频道视频注入） ----
-            if (channel_mgr_) {
+            // ---- 频道成员校验（防跨频道视频注入；1v1 通话改用 call 参与者校验） ----
+            if (call_id == 0 && channel_mgr_) {
                 Channel* channel = channel_mgr_->getChannel(sender_channel);
                 if (!channel || !channel->hasUser(sender_id)) {
                     NEVO_LOG_WARN("video_relay", "RX pkt (tcp): user={} is not a member of channel={}, dropping",
@@ -208,6 +218,14 @@ void VideoRelay::relayVideoPacket(const uint8_t* data, uint32_t size,
                     sender_resolved = true;
                 }
             }
+
+            // 1v1 通话：发送者必须是该 call 的参与者（fail-closed）
+            if (call_id != 0 && !isCallParticipantLocked(call_id, sender_id)) {
+                NEVO_LOG_WARN("video_relay", "RX pkt: user={} is not a participant of call={}, dropping",
+                              sender_id.value, call_id);
+                ++packets_dropped_;
+                return;
+            }
         }
     }
 
@@ -240,8 +258,8 @@ void VideoRelay::relayVideoPacket(const uint8_t* data, uint32_t size,
                 endpoint_to_user_[sender_key] = sender_id;
             }
 
-            // ---- 频道成员校验（防跨频道视频注入） ----
-            if (channel_mgr_) {
+            // ---- 频道成员校验（防跨频道视频注入；1v1 通话改用 call 参与者校验） ----
+            if (call_id == 0 && channel_mgr_) {
                 Channel* channel = channel_mgr_->getChannel(sender_channel);
                 if (!channel || !channel->hasUser(sender_id)) {
                     NEVO_LOG_WARN("video_relay", "RX pkt: user={} is not a member of channel={}, dropping",
@@ -252,7 +270,9 @@ void VideoRelay::relayVideoPacket(const uint8_t* data, uint32_t size,
             }
         }
 
-        peers = getChannelPeersLocked(sender_id, sender_channel);
+        peers = call_id != 0
+            ? getCallPeersLocked(sender_id, call_id)
+            : getChannelPeersLocked(sender_id, sender_channel);
     }
 
     // --- Prepare AAD for decryption and re-encryption ---
@@ -350,14 +370,22 @@ void VideoRelay::relayVideoPacket(const uint8_t* data, uint32_t size,
             return;
         }
 
-        sender_channel = packet_channel;
-        if (!sender_channel) {
+        // 1v1 通话：解密认证通过后校验 call 参与者
+        if (call_id != 0 && !isCallParticipantLocked(call_id, sender_id)) {
+            NEVO_LOG_WARN("video_relay", "RX pkt: user={} is not a participant of call={}, dropping",
+                          sender_id.value, call_id);
             ++packets_dropped_;
             return;
         }
 
-        // ---- 频道成员校验（防跨频道视频注入） ----
-        if (channel_mgr_) {
+        sender_channel = packet_channel;
+        if (!sender_channel && call_id == 0) {
+            ++packets_dropped_;
+            return;
+        }
+
+        // ---- 频道成员校验（防跨频道视频注入；1v1 通话改用 call 参与者校验） ----
+        if (call_id == 0 && channel_mgr_) {
             Channel* channel = channel_mgr_->getChannel(sender_channel);
             if (!channel || !channel->hasUser(sender_id)) {
                 NEVO_LOG_WARN("video_relay", "RX pkt: user={} is not a member of channel={}, dropping",
@@ -387,7 +415,9 @@ void VideoRelay::relayVideoPacket(const uint8_t* data, uint32_t size,
                           sender_channel.value);
         }
 
-        peers = getChannelPeersLocked(sender_id, sender_channel);
+        peers = call_id != 0
+            ? getCallPeersLocked(sender_id, call_id)
+            : getChannelPeersLocked(sender_id, sender_channel);
 
         if (peers.empty()) {
             NEVO_LOG_INFO("video_relay", "No peers to forward to (empty peer list)");
@@ -561,6 +591,42 @@ void VideoRelay::updateClientChannel(UserId user_id, ChannelId channel_id) {
     }
 }
 
+void VideoRelay::registerCallParticipant(uint64_t call_id, UserId user_id) {
+    if (call_id == 0 || !user_id) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    call_participants_[call_id].insert(user_id);
+    NEVO_LOG_INFO("video_relay", "Registered call participant: call_id={}, user={}",
+                  call_id, user_id.value);
+}
+
+void VideoRelay::unregisterCallParticipant(uint64_t call_id, UserId user_id) {
+    if (call_id == 0 || !user_id) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = call_participants_.find(call_id);
+    if (it == call_participants_.end()) {
+        return;
+    }
+    it->second.erase(user_id);
+    if (it->second.empty()) {
+        call_participants_.erase(it);
+    }
+    NEVO_LOG_INFO("video_relay", "Unregistered call participant: call_id={}, user={}",
+                  call_id, user_id.value);
+}
+
+void VideoRelay::unregisterCall(uint64_t call_id) {
+    if (call_id == 0) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    call_participants_.erase(call_id);
+    NEVO_LOG_INFO("video_relay", "Unregistered call: call_id={}", call_id);
+}
+
 // ============================================================
 // 内部方法
 // ============================================================
@@ -579,6 +645,38 @@ std::optional<UserId> VideoRelay::findUserByEndpointLocked(
         return it->second;
     }
     return std::nullopt;
+}
+
+bool VideoRelay::isCallParticipantLocked(uint64_t call_id, UserId user_id) const {
+    auto it = call_participants_.find(call_id);
+    return it != call_participants_.end() && it->second.count(user_id) > 0;
+}
+
+std::vector<VideoRelay::VideoPeerTarget> VideoRelay::getCallPeersLocked(
+    UserId sender_id, uint64_t call_id) const {
+    std::vector<VideoPeerTarget> peers;
+    auto it = call_participants_.find(call_id);
+    if (it == call_participants_.end()) {
+        return peers;
+    }
+
+    for (UserId uid : it->second) {
+        if (uid == sender_id) {
+            continue;
+        }
+
+        VideoPeerTarget target;
+        target.user_id = uid;
+
+        auto map_it = client_map_.find(uid);
+        if (map_it != client_map_.end()) {
+            for (const auto& [ep_key, mapping] : map_it->second) {
+                target.udp_endpoints.push_back(mapping.endpoint);
+            }
+        }
+        peers.push_back(std::move(target));
+    }
+    return peers;
 }
 
 std::vector<VideoRelay::VideoPeerTarget> VideoRelay::getChannelPeersLocked(

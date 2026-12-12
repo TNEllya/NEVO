@@ -1,11 +1,16 @@
 #include <jni.h>
 #include <android/log.h>
+#include <atomic>
 #include <cstring>
+#include <exception>
+#include <mutex>
 #include <vector>
 #include <memory>
 #include <algorithm>
 #include <limits>
 #include <opus/opus.h>
+
+#include "nevo/core/audio/TseStage.h"
 
 #define LOG_TAG "NevoJNI_Audio"
 #define LOGD(...) __android_log_print(ANDROID_LOG_DEBUG, LOG_TAG, __VA_ARGS__)
@@ -26,7 +31,63 @@ struct JitterPacket {
 static std::vector<JitterPacket> g_jitter_buffer;
 static constexpr size_t kMaxJitterPackets = 64;
 
+// ---- 目标说话人分离（「只收录我的声音」）----
+// 与桌面端同一套 C++ 核心（nevo::TseStage），这里只做 JNI 侧的状态保持：
+// 编码线程逐帧调用，开关是原子量，模型/声纹通过 setTargetSpeaker* 更新。
+static std::mutex g_tse_mutex;
+static std::unique_ptr<nevo::TseStage> g_tse_stage;
+static std::atomic<bool> g_tse_enabled{false};
+static std::vector<float> g_tse_scratch;
+
 extern "C" {
+
+JNIEXPORT jboolean JNICALL
+Java_com_nevo_voip_core_audio_NativeAudioEngine_nativeSetTargetSpeakerEnabled(
+    JNIEnv* env, jclass cls, jboolean enabled) {
+    (void)env;
+    (void)cls;
+    try {
+        std::lock_guard<std::mutex> lock(g_tse_mutex);
+        if (enabled && !g_tse_stage) {
+            nevo::TseStage::Config cfg;
+            cfg.input_rate = static_cast<uint32_t>(g_sample_rate);
+            cfg.enabled = false;
+            g_tse_stage = std::make_unique<nevo::TseStage>(cfg, nullptr);
+            LOGD("TSE stage created (%u Hz)", cfg.input_rate);
+        }
+        if (g_tse_stage) {
+            g_tse_stage->setEnabled(enabled == JNI_TRUE);
+        }
+        g_tse_enabled.store(enabled == JNI_TRUE, std::memory_order_relaxed);
+        return JNI_TRUE;
+    } catch (const std::exception& e) {
+        LOGE("setTargetSpeakerEnabled failed: %s", e.what());
+        return JNI_FALSE;
+    }
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_nevo_voip_core_audio_NativeAudioEngine_nativeSetSpeakerEmbedding(
+    JNIEnv* env, jclass cls, jfloatArray embedding) {
+    (void)env;
+    (void)cls;
+    // 声纹嵌入要先由注册流程算出（192 维），这里只负责转交给模型验证器。
+    // 当前 TseMaskProvider 的 ONNX 实现尚未接入 JNI（模型文件较大，随 APK 分发要单独决策），
+    // 因此这一步先返回 false，让 Kotlin 侧知道「开关能开，但分离模型还没装」。
+    if (!embedding) return JNI_FALSE;
+    const jsize n = env->GetArrayLength(embedding);
+    LOGW("setSpeakerEmbedding: %d dims received, model provider not wired in JNI yet", static_cast<int>(n));
+    return JNI_FALSE;
+}
+
+JNIEXPORT jint JNICALL
+Java_com_nevo_voip_core_audio_NativeAudioEngine_nativeTargetSpeakerLatency(
+    JNIEnv* env, jclass cls) {
+    (void)env;
+    (void)cls;
+    return g_tse_enabled.load(std::memory_order_relaxed)
+        ? static_cast<jint>(nevo::TseStage::kLatencySamples) : 0;
+}
 
 JNIEXPORT jboolean JNICALL
 Java_com_nevo_voip_core_audio_NativeAudioEngine_nativeInitAudio(
@@ -116,6 +177,28 @@ Java_com_nevo_voip_core_audio_NativeAudioEngine_nativeEncodeOpus(
     std::vector<opus_int16> pcmData(static_cast<size_t>(fs * g_channels));
     env->GetShortArrayRegion(pcm, 0, static_cast<jsize>(fs * g_channels),
                              pcmData.data());
+
+    // 「只收录我的声音」：在 Opus 编码前过一道 TSE（21ms 固定延迟）。
+    // 关闭时完全不介入，行为与以前逐位一致。
+    if (g_tse_enabled.load(std::memory_order_relaxed) && fs * g_channels == fs) {
+        std::lock_guard<std::mutex> lock(g_tse_mutex);
+        if (g_tse_stage && g_tse_stage->enabled()) {
+            const uint32_t n = static_cast<uint32_t>(fs);
+            g_tse_scratch.resize(n);
+            std::vector<float> in(n);
+            for (uint32_t i = 0; i < n; ++i) {
+                in[i] = static_cast<float>(pcmData[i]) / 32768.0f;
+            }
+            // TseStage 要求 960 的整数倍：48k 下 20ms 帧正好 960，40ms 帧 1920 也成
+            if (n % 960 == 0) {
+                g_tse_stage->process(in.data(), g_tse_scratch.data(), n);
+                for (uint32_t i = 0; i < n; ++i) {
+                    const float v = std::max(-1.0f, std::min(1.0f, g_tse_scratch[i]));
+                    pcmData[i] = static_cast<opus_int16>(v * 32767.0f);
+                }
+            }
+        }
+    }
 
     constexpr int kMaxOpusFrame = 4000;
     std::vector<uint8_t> opusData(kMaxOpusFrame, 0);

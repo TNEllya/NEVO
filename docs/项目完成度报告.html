@@ -1,0 +1,284 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>NEVO 项目完成度报告</title>
+<style>
+  :root{
+    --bg:#f6f6f4; --card:#ffffff; --text:#1a1a1a; --muted:#6f6f6c; --line:#e6e5e1;
+    --accent:#2563eb; --accent-soft:#e8f0fe;
+    --ok:#16a34a; --warn:#d97706; --bad:#dc2626; --na:#9ca3af;
+    --ok-bg:#eaf7ee; --warn-bg:#fdf3e3; --bad-bg:#fdecec; --na-bg:#f1f2f4;
+  }
+  @media (prefers-color-scheme: dark){
+    :root{
+      --bg:#111214; --card:#1a1c1f; --text:#e9e9e7; --muted:#9a9a97; --line:#2a2d31;
+      --accent:#5b9dff; --accent-soft:#17253c;
+      --ok:#4ade80; --warn:#fbbf24; --bad:#f87171; --na:#7b7f86;
+      --ok-bg:#12241a; --warn-bg:#2a2213; --bad-bg:#2a1616; --na-bg:#22252a;
+    }
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{
+    background:var(--bg); color:var(--text);
+    font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+    line-height:1.65; font-size:15px; padding:40px 20px 80px;
+  }
+  .wrap{max-width:880px;margin:0 auto}
+  header{margin-bottom:36px}
+  h1{font-size:28px;font-weight:600;letter-spacing:-.02em}
+  .sub{color:var(--muted);font-size:14px;margin-top:6px}
+  .meta{display:flex;flex-wrap:wrap;gap:8px;margin-top:16px}
+  .chip{font-size:12px;color:var(--muted);border:1px solid var(--line);border-radius:999px;padding:3px 12px;background:var(--card)}
+  h2{font-size:13px;font-weight:600;letter-spacing:.12em;text-transform:uppercase;color:var(--muted);margin:44px 0 14px}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:24px}
+  .grid{display:grid;gap:14px}
+
+  /* 总览 */
+  .overview{display:grid;grid-template-columns:auto 1fr;gap:32px;align-items:center}
+  @media(max-width:640px){.overview{grid-template-columns:1fr;justify-items:center}}
+  .ring{position:relative;width:170px;height:170px}
+  .ring svg{transform:rotate(-90deg)}
+  .ring .num{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center}
+  .ring .num b{font-size:38px;font-weight:600;letter-spacing:-.02em}
+  .ring .num span{font-size:12px;color:var(--muted)}
+  .legend{display:flex;flex-direction:column;gap:14px;min-width:0}
+  .lrow{display:flex;align-items:baseline;gap:12px}
+  .lrow .k{font-size:13px;color:var(--muted);flex:none;width:104px}
+  .lrow b{font-size:22px;font-weight:600}
+  .lrow small{font-size:12px;color:var(--muted)}
+  .note{font-size:12.5px;color:var(--muted);border-left:2px solid var(--line);padding-left:12px;margin-top:18px}
+
+  /* 模块条 */
+  .mrow{display:grid;grid-template-columns:150px 46px 1fr 58px;gap:10px;align-items:center;padding:9px 0;border-bottom:1px solid var(--line)}
+  .mrow:last-child{border-bottom:none}
+  .mrow .name{font-size:14px;font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .mrow .wt{font-size:11px;color:var(--muted)}
+  .bars{display:flex;flex-direction:column;gap:4px}
+  .bar{height:6px;background:var(--bg);border-radius:999px;overflow:hidden;position:relative}
+  .bar i{display:block;height:100%;border-radius:999px}
+  .bar.l1 i{background:var(--accent)}
+  .bar.l2 i{background:var(--ok);opacity:.75}
+  .mrow .val{font-size:13px;text-align:right;font-variant-numeric:tabular-nums}
+  .mlabels{display:flex;gap:22px;font-size:11.5px;color:var(--muted);margin-top:12px;padding-left:160px}
+  .dot{display:inline-block;width:8px;height:8px;border-radius:2px;margin-right:5px;vertical-align:middle}
+
+  /* 功能矩阵 */
+  .fgroup{margin-bottom:20px}
+  .fgroup h3{font-size:13.5px;font-weight:600;margin-bottom:10px}
+  .fpills{display:flex;flex-wrap:wrap;gap:8px}
+  .pill{display:inline-flex;align-items:center;gap:7px;font-size:13px;border-radius:999px;padding:6px 14px;border:1px solid var(--line);background:var(--card)}
+  .pill s{text-decoration:none;width:7px;height:7px;border-radius:50%}
+  .pill.ok s{background:var(--ok)} .pill.warn s{background:var(--warn)}
+  .pill.bad s{background:var(--bad)} .pill.na s{background:var(--na)}
+  .pill small{color:var(--muted);font-size:11.5px}
+
+  /* 待办 */
+  .issues{display:flex;flex-direction:column}
+  .irow{display:flex;gap:12px;align-items:baseline;padding:10px 0;border-bottom:1px solid var(--line);font-size:14px}
+  .irow:last-child{border-bottom:none}
+  .iid{font-family:ui-monospace,monospace;font-size:12px;color:var(--muted);flex:none;width:30px}
+  .tag{flex:none;font-size:11px;border-radius:5px;padding:1px 8px;font-weight:500}
+  .t1{background:var(--bad-bg);color:var(--bad)} .t2{background:var(--warn-bg);color:var(--warn)} .t3{background:var(--accent-soft);color:var(--accent)}
+  a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+  .sum{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:16px}
+  .sum .box{flex:1;min-width:120px;background:var(--bg);border-radius:10px;padding:14px 16px}
+  .sum .box p{font-size:12px;color:var(--muted)} .sum .box b{font-size:22px;font-weight:600}
+
+  /* 指标 */
+  .metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:12px}
+  .metric{background:var(--bg);border-radius:10px;padding:14px 16px}
+  .metric p{font-size:12px;color:var(--muted)} .metric b{font-size:20px;font-weight:600;display:block;margin-top:2px}
+  footer{margin-top:48px;font-size:12px;color:var(--muted);border-top:1px solid var(--line);padding-top:18px}
+  ul.clean{padding-left:18px} ul.clean li{margin:5px 0}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<header>
+  <h1>NEVO 项目完成度报告</h1>
+  <div class="sub">低延迟端到端加密 VoIP 通讯系统 · C++20 服务端 / Electron V3 / Android / iOS</div>
+  <div class="meta">
+    <span class="chip">报告日期 2026-09-12</span>
+    <span class="chip">基线 master @ e704772</span>
+    <span class="chip">GitLab team-ne/nevo</span>
+    <span class="chip">口径：实测逐项核验，非文档转述</span>
+  </div>
+  <div class="note" style="margin-top:18px;border-left-color:var(--warn);color:var(--text)">
+    <b>2026-11-04 接手复核更正</b>：工作项 #1「外网视频不可用」的代码路径
+    <b>已实现</b>（VideoRelay TCP 下发 + ClientSession + 网关 TCP 媒体帧，提交 <code>35c9d54</code>），
+    剩余风险是缺少自动化回归与外网真机验证；#4 iOS 代码量已超骨架但当前不可构建。
+    详见 <a href="项目接手与状态核对.md">docs/项目接手与状态核对.md</a>。
+  </div>
+</header>
+
+<h2>一、总体完成度</h2>
+<div class="card overview">
+  <div class="ring">
+    <svg width="170" height="170" viewBox="0 0 170 170">
+      <circle cx="85" cy="85" r="72" fill="none" stroke="var(--line)" stroke-width="11"/>
+      <circle cx="85" cy="85" r="72" fill="none" stroke="var(--accent)" stroke-width="11"
+              stroke-linecap="round" stroke-dasharray="366.4 452.4"/>
+    </svg>
+    <div class="num"><b>81%</b><span>加权完成率</span></div>
+  </div>
+  <div class="legend">
+    <div class="lrow"><span class="k">L1 工程交付</span><b>90%</b><small>代码 / 构建 / 文档 / 测试资产齐备度</small></div>
+    <div class="lrow"><span class="k">L2 运行验证</span><b>75%</b><small>可构建 · 可运行 · 经部署或真机验证</small></div>
+    <div class="note">加权公式：<b>L1 × 40% + L2 × 60%</b>。运行验证权重更高，避免"代码写完即算完成"的虚报。
+      本报告所有结论均经代码逐项核验，已剔除 6 条旧文档中失效的结论（详见第四节）。</div>
+  </div>
+</div>
+
+<h2>二、模块完成度</h2>
+<div class="card">
+  <div class="mrow"><span class="name">core 核心引擎</span><span class="wt">权重 15</span>
+    <div class="bars"><div class="bar l1"><i style="width:95%"></i></div><div class="bar l2"><i style="width:85%"></i></div></div>
+    <span class="val">95 / 85</span></div>
+  <div class="mrow"><span class="name">network 网络层</span><span class="wt">权重 15</span>
+    <div class="bars"><div class="bar l1"><i style="width:95%"></i></div><div class="bar l2"><i style="width:80%"></i></div></div>
+    <span class="val">95 / 80</span></div>
+  <div class="mrow"><span class="name">server 服务端</span><span class="wt">权重 20</span>
+    <div class="bars"><div class="bar l1"><i style="width:95%"></i></div><div class="bar l2"><i style="width:75%"></i></div></div>
+    <span class="val">95 / 75</span></div>
+  <div class="mrow"><span class="name">proto 协议层</span><span class="wt">权重 8</span>
+    <div class="bars"><div class="bar l1"><i style="width:95%"></i></div><div class="bar l2"><i style="width:85%"></i></div></div>
+    <span class="val">95 / 85</span></div>
+  <div class="mrow"><span class="name">Electron V3 客户端</span><span class="wt">权重 15</span>
+    <div class="bars"><div class="bar l1"><i style="width:95%"></i></div><div class="bar l2"><i style="width:85%"></i></div></div>
+    <span class="val">95 / 85</span></div>
+  <div class="mrow"><span class="name">Android 客户端</span><span class="wt">权重 10</span>
+    <div class="bars"><div class="bar l1"><i style="width:85%"></i></div><div class="bar l2"><i style="width:60%"></i></div></div>
+    <span class="val">85 / 60</span></div>
+  <div class="mrow"><span class="name">自动更新器</span><span class="wt">权重 5</span>
+    <div class="bars"><div class="bar l1"><i style="width:95%"></i></div><div class="bar l2"><i style="width:85%"></i></div></div>
+    <span class="val">95 / 85</span></div>
+  <div class="mrow"><span class="name">部署 / CI/CD</span><span class="wt">权重 8</span>
+    <div class="bars"><div class="bar l1"><i style="width:80%"></i></div><div class="bar l2"><i style="width:65%"></i></div></div>
+    <span class="val">80 / 65</span></div>
+  <div class="mrow"><span class="name">iOS 客户端</span><span class="wt">权重 4</span>
+    <div class="bars"><div class="bar l1"><i style="width:15%"></i></div><div class="bar l2"><i style="width:5%"></i></div></div>
+    <span class="val">15 / 5</span></div>
+  <div class="mlabels">
+    <span><span class="dot" style="background:var(--accent)"></span>L1 工程交付</span>
+    <span><span class="dot" style="background:var(--ok);opacity:.75"></span>L2 运行验证</span>
+  </div>
+</div>
+
+<h2>三、功能矩阵</h2>
+<div class="card">
+  <div class="fgroup">
+    <h3>核心通信</h3>
+    <div class="fpills">
+      <span class="pill ok"><s></s>实时语音 Opus 48kHz</span>
+      <span class="pill warn"><s></s>视频通话<small>外网不可用</small></span>
+      <span class="pill warn"><s></s>屏幕共享 H.264<small>外网不可用</small></span>
+      <span class="pill ok"><s></s>频道文字聊天</span>
+      <span class="pill ok"><s></s>文件传输</span>
+    </div>
+  </div>
+  <div class="fgroup">
+    <h3>安全与网络</h3>
+    <div class="fpills">
+      <span class="pill ok"><s></s>端到端加密 XChaCha20</span>
+      <span class="pill ok"><s></s>密钥轮换 10min/20s 重叠</span>
+      <span class="pill ok"><s></s>NAT 四层级联穿透</span>
+      <span class="pill warn"><s></s>TLS 控制通道<small>可选未强制</small></span>
+    </div>
+  </div>
+  <div class="fgroup">
+    <h3>客户端</h3>
+    <div class="fpills">
+      <span class="pill ok"><s></s>Electron V3<small>活跃主力</small></span>
+      <span class="pill warn"><s></s>Android Kotlin<small>缺近期真机验证</small></span>
+      <span class="pill bad"><s></s>iOS Swift<small>仅骨架</small></span>
+      <span class="pill na"><s></s>React 客户端<small>实验性·定位未决</small></span>
+    </div>
+  </div>
+  <div class="fgroup">
+    <h3>管理与运维</h3>
+    <div class="fpills">
+      <span class="pill ok"><s></s>频道树 + 权限位掩码</span>
+      <span class="pill ok"><s></s>踢出/封禁/移动/服主绑定</span>
+      <span class="pill ok"><s></s>Web 管理面板 8090</span>
+      <span class="pill ok"><s></s>自动更新（签名/delta/回滚）</span>
+      <span class="pill warn"><s></s>Docker 部署<small>compose 在 docs/ 非根目录</small></span>
+      <span class="pill ok"><s></s>NSIS 安装包</span>
+      <span class="pill ok"><s></s>CI（build + docker 发布）</span>
+    </div>
+  </div>
+  <div class="fgroup" style="margin-bottom:0">
+    <h3>质量与文档</h3>
+    <div class="fpills">
+      <span class="pill ok"><s></s>459 个 GTest 用例 + 8 个 Python 测试</span>
+      <span class="pill ok"><s></s>BUILD_TESTING 默认开启</span>
+      <span class="pill warn"><s></s>CHANGELOG 滞后<small>0.0.4 vs tag 0.0.8</small></span>
+      <span class="pill bad"><s></s>缺少 LICENSE</span>
+      <span class="pill warn"><s></s>docs/ 含嵌套副本</span>
+    </div>
+  </div>
+</div>
+
+<h2>四、风险与待办（GitLab 工作项）</h2>
+<div class="card">
+  <div class="sum">
+    <div class="box"><p>开放工作项</p><b>14</b></div>
+    <div class="box"><p style="color:var(--bad)">P1 高</p><b style="color:var(--bad)">3</b></div>
+    <div class="box"><p style="color:var(--warn)">P2 中</p><b style="color:var(--warn)">5</b></div>
+    <div class="box"><p style="color:var(--accent)">P3 低</p><b style="color:var(--accent)">5</b></div>
+  </div>
+  <div class="issues">
+    <div class="irow"><span class="iid">#1</span><span class="tag t1">P1</span><span>外网视频不可用 — VideoRelay 缺少与 AudioRelay 对称的 TCP 隧道路径</span></div>
+    <div class="irow"><span class="iid">#2</span><span class="tag t1">P1</span><span>TLS 控制通道非强制，明文信令含管理员口令与 bind_key</span></div>
+    <div class="irow"><span class="iid">#3</span><span class="tag t1">P1</span><span>测试脚本硬编码 SSH/Docker 凭据，需轮换并环境变量化</span></div>
+    <div class="irow"><span class="iid">#4</span><span class="tag t2">P2</span><span>iOS 客户端仅骨架（Status: Skeleton），未接入音频桥</span></div>
+    <div class="irow"><span class="iid">#5</span><span class="tag t2">P2</span><span>voice.proto 注释仍写 AES-GCM，实为 XChaCha20-Poly1305</span></div>
+    <div class="irow"><span class="iid">#6</span><span class="tag t2">P2</span><span>并发登录受 SQLite 锁竞争影响，偶发 1~1.5s 抖动</span></div>
+    <div class="irow" style="color:var(--muted);font-size:13px">
+      <span class="iid">…</span><span>另有 P2×2、P3×5 与总览跟踪项 #14，详见
+      <a href="http://192.168.31.39:8080/team-ne/nevo/-/issues">GitLab 工作项列表</a> ·
+      <a href="http://192.168.31.39:8080/team-ne/nevo/-/boards/2">优先级看板</a></span></div>
+  </div>
+  <div class="note" style="margin-top:16px">
+    <b>已证伪剔除的历史结论</b>（旧文档列为待办，实测已修复或不存在，不重复投入）：
+    Android 加密回退缺 X25519 · BUILD_TESTING 默认关闭 · 文件传输未实现 · PacketCodec 缺视频编解码 ·
+    根目录 README 已删 · Docker 部署文件已删。
+  </div>
+</div>
+
+<h2>五、关键指标</h2>
+<div class="metrics">
+  <div class="metric"><p>提交数</p><b>73</b></div>
+  <div class="metric"><p>跟踪文件</p><b>570</b></div>
+  <div class="metric"><p>自有代码行</p><b>87,322</b></div>
+  <div class="metric"><p>GTest 用例</p><b>459</b></div>
+  <div class="metric"><p>协议消息</p><b>79</b></div>
+  <div class="metric"><p>.git 体积</p><b>59 MB</b></div>
+  <div class="metric"><p>版本标签</p><b>3</b></div>
+  <div class="metric"><p>开放工作项</p><b>14</b></div>
+</div>
+<div class="note" style="margin-top:14px">自有代码行已剔除第三方单头库（miniaudio）、protobuf 生成代码与 node_modules。</div>
+
+<h2>六、结论与建议</h2>
+<div class="card">
+  <p style="margin-bottom:14px">项目<b>工程成熟度较高</b>：核心通信链路（语音、加密、NAT 穿透、密钥轮换）完整且经部署验证，
+  测试覆盖扎实（459 用例），代码内自有 TODO 仅 1 处。完成度短板集中在<b>运行验证与收尾</b>，
+  而非功能实现本身。</p>
+  <ul class="clean">
+    <li><b>最优先（P1）</b>：外网视频是唯一已宣称但不可用的核心能力，补齐 VideoRelay 的 TCP 隧道路径即可闭合；两项安全项成本低、收益高。</li>
+    <li><b>结构性决策</b>：iOS 端与 React 客户端的去留需尽快明确 —— 一个决定 L2 上限，一个决定维护成本。</li>
+    <li><b>低成本的分数提升</b>：把 docker-compose 移回根目录、补 LICENSE、同步 CHANGELOG，三件事约半天即可消除三处文档/现实脱节。</li>
+    <li><b>验证缺口</b>：Android 端缺近期真机回归记录，建议纳入下一轮冒烟；Android 仓库亦缺 gradlew wrapper（当前依赖本机 Gradle）。</li>
+  </ul>
+</div>
+
+<footer>
+  NEVO 项目完成度报告 · 生成于 2026-09-12 · 基线 master @ e704772（73 commits）·
+  数据来源：仓库实测 + GitLab 工作项 team-ne/nevo · 口径：L1 工程交付 ×40% + L2 运行验证 ×60%
+</footer>
+
+</div>
+</body>
+</html>

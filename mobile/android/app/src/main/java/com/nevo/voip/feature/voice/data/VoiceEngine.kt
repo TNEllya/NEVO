@@ -58,6 +58,28 @@ class VoiceEngine @Inject constructor(
         instance = this
     }
 
+    /**
+     * 「只收录我的声音」开关（与桌面端同一个语义）。
+     * 打开后编码前会过一道目标说话人分离；模型未随 APK 分发时原生侧返回 false，
+     * 此时只保留噪声门限的行为，UI 应据此提示「只做噪声门限」。
+     */
+    suspend fun setTargetSpeakerEnabled(enabled: Boolean): Boolean = withContext(Dispatchers.IO) {
+        if (!init()) return@withContext false
+        val ok = nativeAudioEngine.setTargetSpeakerEnabled(enabled)
+        if (!ok) {
+            android.util.Log.w(TAG, "target speaker switch not supported by native lib")
+        } else {
+            android.util.Log.i(TAG, "target speaker enabled=$enabled, extra latency ${nativeAudioEngine.targetSpeakerLatency()} samples")
+        }
+        ok
+    }
+
+    /** 把注册流程算出的 192 维声纹嵌入交给原生侧（模型就位后才有意义）。 */
+    suspend fun setSpeakerEmbedding(embedding: FloatArray): Boolean = withContext(Dispatchers.IO) {
+        if (!init()) return@withContext false
+        nativeAudioEngine.setSpeakerEmbedding(embedding)
+    }
+
     private val nativeAudioEngine = NativeAudioEngine()
     private val voiceCryptoState = VoiceCryptoState()
     private val isMuted = AtomicBoolean(false)

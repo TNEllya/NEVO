@@ -63,6 +63,8 @@ enum class ControlMessageType : uint32_t {
     ScreenShareState = 62,
     BindOwnerRequest = 70,
     BindOwnerResponse = 71,
+    SetChannelQualityRequest = 72,
+    SetChannelQualityResponse = 73,
     VideoCallRequest = 80,
     VideoCallResponse = 81,
     VideoCallHangup = 82,

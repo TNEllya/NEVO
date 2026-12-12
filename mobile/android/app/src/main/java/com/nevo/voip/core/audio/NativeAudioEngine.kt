@@ -113,6 +113,41 @@ class NativeAudioEngine {
     val channels: Int
         get() = _channels
 
+    /**
+     * 「只收录我的声音」总开关。开启后 Opus 编码前会过一道目标说话人分离（21ms 固定延迟）。
+     * @return 原生侧是否接受；旧版 so 没有该符号时返回 false，不影响通话
+     */
+    fun setTargetSpeakerEnabled(enabled: Boolean): Boolean {
+        if (!initialized) return false
+        return try {
+            nativeSetTargetSpeakerEnabled(enabled)
+        } catch (e: Throwable) {
+            android.util.Log.w(TAG, "nativeSetTargetSpeakerEnabled unavailable: ${e.message}")
+            false
+        }
+    }
+
+    /** 传入注册时算好的 192 维声纹嵌入；模型尚未随 APK 分发时原生侧返回 false。 */
+    fun setSpeakerEmbedding(embedding: FloatArray): Boolean {
+        if (!initialized) return false
+        return try {
+            nativeSetSpeakerEmbedding(embedding)
+        } catch (e: Throwable) {
+            android.util.Log.w(TAG, "nativeSetSpeakerEmbedding unavailable: ${e.message}")
+            false
+        }
+    }
+
+    /** 当前额外延迟（48kHz 样本）：关闭 0，开启 1008（21ms）。 */
+    fun targetSpeakerLatency(): Int {
+        if (!initialized) return 0
+        return try {
+            nativeTargetSpeakerLatency()
+        } catch (e: Throwable) {
+            0
+        }
+    }
+
     private var _sampleRate = 48000
     private var _channels = 1
 
@@ -122,4 +157,7 @@ class NativeAudioEngine {
     private external fun nativeMixAudio(audioFrames: Array<ShortArray>, volumes: FloatArray): ByteArray?
     private external fun nativeJitterBufferPush(packet: ByteArray, timestamp: Int)
     private external fun nativeJitterBufferPop(): Pair<ByteArray, Int>?
+    private external fun nativeSetTargetSpeakerEnabled(enabled: Boolean): Boolean
+    private external fun nativeSetSpeakerEmbedding(embedding: FloatArray): Boolean
+    private external fun nativeTargetSpeakerLatency(): Int
 }

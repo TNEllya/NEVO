@@ -2,7 +2,7 @@
 
 ## 项目概述
 
-NEVO 是一个多平台 VoIP 语音通信系统，包含 C++ 核心引擎、Kotlin Android 客户端和 Electron Web 客户端（V3）。
+NEVO 是一个多平台 VoIP 语音通信系统，包含 C++ 核心引擎、Qt Quick 桌面客户端（`client-qt/`）、Kotlin Android 客户端。
 
 ## 构建与测试
 
@@ -42,8 +42,8 @@ cd build && ctest --output-on-failure -C Release
 src/core/       → 核心引擎（无外部依赖，纯逻辑）
 src/network/    → 网络传输层（依赖 core）
 src/server/     → 服务端（依赖 core + network）
-src/client/     → C++ 客户端核心（依赖 core + network）+ Electron 网关 Python 协议库
-webclient/      → Electron Web 客户端（V3：electron/ + js/ + gateway.py）
+src/client/     → C++ 客户端核心（依赖 core + network）+ Python 协议库（gui_python/）
+client-qt/      → Qt 6.8 + Qt Quick 桌面客户端（QML + C++，替代原 Electron 客户端）
 mobile/android/ → Kotlin Android 客户端（独立构建，Gradle）
 mobile/ios/     → Swift iOS 客户端（开发中，尚未接入正式构建；无 Xcode 工程）
 proto/          → Protobuf 协议定义（所有平台共享）
@@ -51,22 +51,17 @@ proto/          → Protobuf 协议定义（所有平台共享）
 
 ## 约束
 
-- **客户端改动流程**：修改 `webclient/electron/*.js` 后必须重新打包 app.asar
-  （`node scripts/pack_app_asar.js`），再替换客户端 `resources/app.asar`；禁止直接拷贝旧构建产物。
-  便携客户端目录结构：`NEVO.exe` = 启动器（`webclient/launcher/NevoLauncher.cs`，
-  构建脚本 `scripts/build_client_launcher.ps1`，默认启动失败时自动回退 `--no-sandbox` 等参数，
-  窗口出现后监控 15 秒并在崩溃时清理残留网关/换参数重试）+
-  `NEVO-runtime.exe` = Electron 38.8.6 运行时（原 Electron 33.4.11 在部分安全软件/新系统上
-  会在 Chromium 初始化阶段以 0x80000003 崩溃）。
-  客户端使用**便携式 userData**（`--user-data-dir=<客户端目录>\userdata`）：安全软件常拦截
-  未签名 Electron 写 `%APPDATA%`，会导致单实例锁/缓存初始化失败。网关 `webclient/gateway.py`
-  带 `NEVO_PARENT_PID` 父进程看门狗，主进程硬崩溃后网关自动退出，避免残留占用 8088
+- **客户端（Qt）改动流程**：QML 以文件形式随二进制发布，改完 `client-qt/qml/` 后必须执行
+  `robocopy client-qt\qml build-vs18\bin\Release\qml /MIR`（或直接重新构建）；
+  禁止手改 `build-vs18\bin\Release\qml` 里的副本。构建：
+  `cmake --build build-vs18 --config Release --target nevo_client_qt`，启动入口 `client-qt\run.cmd`。
+  字体（SF Pro Text + 苹方子集，约 15 MB）由 `client-qt/assets/fonttools/build_fonts.py` 生成，
+  原始 ttf/otf 不入库；改字号/字重规格后重跑该脚本。
+- **旧 Electron 客户端已下线**：源码快照保留在 `backup/electron-client-2026-12-10/`（不入库），
+  `webclient/`、`web/`、`nevo-client/`、`installer/` 及其打包脚本已删除，勿再引用。
 - **提交前运行 `python scripts/check_repo_integrity.py`**：新增源码文件必须入库，且 `.gitignore`
   不得误伤源码目录（历史事故：未锚定的 `NEVO/` 在 Windows 大小写不敏感文件系统上匹配了
   `src/**/include/nevo/`，导致 21 个必需源文件从未入库，克隆后无法构建）
 - `3rdparty/` 目录为第三方库（spdlog、miniaudio），**不可修改**
 - 协议变更流程：修改 `proto/*.proto` → 运行 `python scripts/sync_proto_enums.py` → 重新生成各平台代码
-- 桌面 GUI 客户端已下线，客户端仅保留 Electron（`webclient/`）；Electron 网关 `webclient/gateway.py` 复用
-  `src/client/gui_python/` 下的 Python 协议库（`nevo_client.py`、`nevo_wire.py`、`voice_crypto.py`、`proto/`），
-  删除或改动前必须确认网关打包（`webclient/nevo_gateway.spec`）与链路测试（`test/cross_device_repro/`）不受影响
 - Android 客户端使用 Jetpack Compose，独立 Gradle 构建

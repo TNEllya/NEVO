@@ -461,5 +461,87 @@ TEST_F(ServerIntegrationTest, ClientConnectLoginDisconnect) {
     }
 }
 
+// ============================================================
+// 1v1 video call registry tests
+// ============================================================
+
+TEST(VideoCallRegistryTest, CreateRejectsInvalidDuplicateAndBusyUsers) {
+    boost::asio::io_context io_ctx;
+    ServerCore server(io_ctx, 0, 0);
+
+    UserId alice(1001);
+    UserId bob(1002);
+    UserId carol(1003);
+
+    EXPECT_EQ(server.createVideoCall(0, alice, bob),
+              VideoCallCreateResult::InvalidTarget);
+    EXPECT_EQ(server.createVideoCall(10, alice, alice),
+              VideoCallCreateResult::InvalidTarget);
+    EXPECT_EQ(server.createVideoCall(10, alice, bob),
+              VideoCallCreateResult::Ok);
+    EXPECT_EQ(server.createVideoCall(10, carol, bob),
+              VideoCallCreateResult::AlreadyExists);
+    EXPECT_EQ(server.createVideoCall(11, alice, carol),
+              VideoCallCreateResult::CallerBusy);
+    EXPECT_EQ(server.createVideoCall(11, carol, bob),
+              VideoCallCreateResult::CalleeBusy);
+
+    auto info = server.getVideoCall(10);
+    ASSERT_TRUE(info.has_value());
+    EXPECT_EQ(info->caller, alice);
+    EXPECT_EQ(info->callee, bob);
+    EXPECT_FALSE(info->accepted);
+}
+
+TEST(VideoCallRegistryTest, OnlyCalleeCanAcceptOnceAndOnlyParticipantsCanEnd) {
+    boost::asio::io_context io_ctx;
+    ServerCore server(io_ctx, 0, 0);
+
+    UserId alice(2001);
+    UserId bob(2002);
+    UserId mallory(2003);
+
+    ASSERT_EQ(server.createVideoCall(20, alice, bob), VideoCallCreateResult::Ok);
+    EXPECT_FALSE(server.acceptVideoCall(20, alice));
+    EXPECT_FALSE(server.acceptVideoCall(20, mallory));
+    EXPECT_TRUE(server.acceptVideoCall(20, bob));
+    EXPECT_FALSE(server.acceptVideoCall(20, bob));
+
+    auto accepted = server.getVideoCall(20);
+    ASSERT_TRUE(accepted.has_value());
+    EXPECT_TRUE(accepted->accepted);
+
+    EXPECT_FALSE(server.endVideoCall(20, mallory).has_value());
+    auto ended = server.endVideoCall(20, alice);
+    ASSERT_TRUE(ended.has_value());
+    EXPECT_EQ(ended->caller, alice);
+    EXPECT_EQ(ended->callee, bob);
+    EXPECT_FALSE(server.getVideoCall(20).has_value());
+}
+
+TEST(VideoCallRegistryTest, RemoveCallsForDisconnectedUserFreesBothParticipants) {
+    boost::asio::io_context io_ctx;
+    ServerCore server(io_ctx, 0, 0);
+
+    UserId alice(3001);
+    UserId bob(3002);
+    UserId carol(3003);
+
+    ASSERT_EQ(server.createVideoCall(30, alice, bob), VideoCallCreateResult::Ok);
+    ASSERT_EQ(server.createVideoCall(31, carol, bob), VideoCallCreateResult::CalleeBusy);
+    ASSERT_EQ(server.createVideoCall(31, carol, UserId(3004)),
+              VideoCallCreateResult::Ok);
+
+    auto removed = server.removeVideoCallsForUser(bob);
+    ASSERT_EQ(removed.size(), 1u);
+    EXPECT_EQ(removed[0].call_id, 30u);
+    EXPECT_FALSE(server.getVideoCall(30).has_value());
+
+    // Bob is now free to be called by Carol after her first call is ended.
+    ASSERT_TRUE(server.endVideoCall(31, carol).has_value());
+    EXPECT_EQ(server.createVideoCall(32, carol, bob),
+              VideoCallCreateResult::Ok);
+}
+
 } // namespace
 } // namespace nevo

@@ -8,6 +8,7 @@
 
 #include <memory>
 #include <unordered_map>
+#include <unordered_set>
 #include <mutex>
 #include <atomic>
 #include <functional>
@@ -59,6 +60,12 @@ public:
                              const boost::asio::ip::udp::endpoint& ep);
     void updateClientChannel(UserId user_id, ChannelId channel_id);
 
+    /// 1v1 视频通话：登记/注销 call_id 参与者。只有被服务端接受的通话
+    /// 才登记；call_id != 0 的媒体帧只会在这些参与者之间转发。
+    void registerCallParticipant(uint64_t call_id, UserId user_id);
+    void unregisterCallParticipant(uint64_t call_id, UserId user_id);
+    void unregisterCall(uint64_t call_id);
+
     uint64_t packetsRelayed() const { return packets_relayed_.load(); }
     uint64_t packetsDropped() const { return packets_dropped_.load(); }
     uint64_t packetsReceived() const { return packets_received_.load(); }
@@ -82,6 +89,9 @@ private:
 
     std::vector<VideoPeerTarget> getChannelPeersLocked(
         UserId sender_id, ChannelId channel_id) const;
+    std::vector<VideoPeerTarget> getCallPeersLocked(
+        UserId sender_id, uint64_t call_id) const;
+    bool isCallParticipantLocked(uint64_t call_id, UserId user_id) const;
     std::shared_ptr<VoiceCrypto> getOrCreateCryptoForUserLocked(UserId user_id);
     void _dumpClientMap();
 
@@ -95,6 +105,8 @@ private:
     // 用户 ID -> (端点键 -> 视频映射)（支持同一账号多设备并存）
     std::unordered_map<UserId,
         std::unordered_map<std::string, VideoClientMapping>> client_map_;
+    // call_id -> 参与者集合（1v1 通话媒体隔离）
+    std::unordered_map<uint64_t, std::unordered_set<UserId>> call_participants_;
     std::unordered_map<std::string, UserId> endpoint_to_user_;
     // 使用 shared_ptr：转发路径在锁外持有引用，防止用户断线时对象被并发销毁
     std::unordered_map<UserId, std::shared_ptr<VoiceCrypto>> client_cryptos_;

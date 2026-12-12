@@ -1,5 +1,5 @@
 # NEVO Python 运行时依赖
-# 适用于服务端管理 GUI（PyQt5）、Web 代理与 Electron 网关（webclient/gateway.py）
+# 适用于服务端管理 GUI（PyQt5）与 Python 协议库
 
 # 服务端管理 GUI (PyQt5 + qfluentwidgets)
 PyQt5>=5.15.10
@@ -7,7 +7,7 @@ PyQt5-Qt5>=5.15.2
 PyQt5-sip>=12.13
 PyQt-Fluent-Widgets>=1.7.0
 
-# 网络/加密/协议（Electron 网关依赖：nevo_client / voice_crypto / proto）
+# 网络/加密/协议（nevo_client / voice_crypto / proto）
 cryptography>=42.0.0
 pynacl>=1.5.0
 protobuf>=4.25.0
@@ -15,5 +15,5 @@ protobuf>=4.25.0
 # 系统（Web 代理 web/server.py）
 psutil>=5.9.8
 
-# 打包工具（nevo_gateway.spec / 服务端管理 GUI）
+# 打包工具（服务端管理 GUI）
 pyinstaller>=6.0.0

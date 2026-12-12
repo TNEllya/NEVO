@@ -9,7 +9,7 @@
 #
 # Quick run:
 #   docker run -d --name nevo-server \
-#     -p 24430:24430/tcp -p 24431:24431/udp -p 24433:24433/tcp -p 8090:8090/tcp \
+#     -p 24430:24430/tcp -p 24431:24431/udp -p 24432:24432/udp -p 24433:24433/tcp \
 #     -v nevo-data:/var/lib/nevo \
 #     nevo-server:latest
 # ============================================================
@@ -61,7 +61,6 @@ COPY cmake ./cmake
 COPY 3rdparty ./3rdparty
 COPY proto ./proto
 COPY src ./src
-COPY web ./web
 COPY server_config.example.json ./
 
 # Regenerate protobuf C++ sources with the container's protoc so the generated
@@ -89,11 +88,9 @@ ENV DEBIAN_FRONTEND=noninteractive \
     LANG=C.UTF-8 \
     LC_ALL=C.UTF-8 \
     TZ=UTC \
-    NEVO_WEB_HOST=0.0.0.0 \
-    NEVO_WEB_PORT=8090 \
     NEVO_CONTROL_PORT=24433
 
-# Install runtime dependencies. python3 is required by the bundled web management proxy.
+# Install runtime dependencies.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     libopus0 \
@@ -102,8 +99,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libssl3 \
     libprotobuf32 \
     libargon2-1 \
-    python3 \
-    python3-psutil \
     netcat-openbsd \
     && rm -rf /var/lib/apt/lists/* \
     && apt-get clean
@@ -117,15 +112,14 @@ COPY --from=builder /build/build/bin/nevo_server /usr/local/bin/nevo_server
 RUN chmod 755 /usr/local/bin/nevo_server && \
     chown root:root /usr/local/bin/nevo_server
 
-# Copy the bundled web management UI and example configuration.
-COPY --from=builder /build/web /usr/share/nevo/web
+# Copy the example configuration.
 COPY --from=builder /build/server_config.example.json /etc/nevo/server_config.example.json
 
 # Prepare writable directories.
 RUN mkdir -p /var/lib/nevo /etc/nevo /var/log/nevo && \
     chown -R nevo:nevo /var/lib/nevo /etc/nevo /var/log/nevo
 
-# Entrypoint handles config initialization, signal forwarding and web proxy startup.
+# Entrypoint handles config initialization, environment overrides and signal forwarding.
 COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 RUN chmod 755 /usr/local/bin/docker-entrypoint.sh
 
@@ -134,8 +128,7 @@ RUN chmod 755 /usr/local/bin/docker-entrypoint.sh
 # 24431/udp - voice media
 # 24432/udp - video/screen-share media (auto-assigned as udp_port + 1)
 # 24433/tcp - management control server (JSON-over-TCP)
-# 8090/tcp  - web management UI
-EXPOSE 24430/tcp 24431/udp 24432/udp 24433/tcp 8090/tcp
+EXPOSE 24430/tcp 24431/udp 24432/udp 24433/tcp
 
 # Persistent data volumes.
 VOLUME ["/var/lib/nevo"]

@@ -1,0 +1,26 @@
+{
+  "ok": true,
+  "checks": {
+    "moduleLoaded": true,
+    "sectionPresent": true,
+    "greyedWhenNoProfile": true,
+    "descAsksEnroll": true,
+    "vpEmpty": true,
+    "statusNotEnrolled": true,
+    "clickRevertedWithoutProfile": true,
+    "notPersisted": true,
+    "descPromptsRecord": true,
+    "enabledAfterEnroll": true,
+    "vpShowsRecorded": true,
+    "descMentionsModelNotReady": true,
+    "canEnableWithProfile": true,
+    "persisted": true,
+    "gateReadsSetting": true,
+    "descOnWithoutModel": true
+  },
+  "screenshots": [
+    "C:\\Users\\yzd20\\Desktop\\Project\\NEVO\\docs\\reports\\voiceprint-m3-build\\settings-no-profile.png",
+    "C:\\Users\\yzd20\\Desktop\\Project\\NEVO\\docs\\reports\\voiceprint-m3-build\\settings-enabled.png"
+  ],
+  "page": "http://127.0.0.1:8088/index.html"
+}

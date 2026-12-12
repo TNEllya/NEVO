@@ -13,6 +13,8 @@
 
 #include "nevo/client/NetworkManager.h"
 
+#include "ClientWireCodec.h"
+
 #include "nevo/core/common/Logger.h"
 #include "nevo/core/protocol/PacketCodec.h"
 
@@ -29,6 +31,39 @@
 #include <cstring>
 
 namespace nevo {
+
+namespace {
+
+/// 判断服务端是否在本机 / 局域网内（不需要 NAT 穿透）
+bool isLocalEndpoint(const boost::asio::ip::udp::endpoint& ep)
+{
+    if (ep.port() == 0) {
+        return false;
+    }
+    const auto addr = ep.address();
+    if (addr.is_loopback() || addr.is_unspecified()) {
+        return true;
+    }
+    if (addr.is_v4()) {
+        const auto v4 = addr.to_v4().to_uint();
+        // 10.0.0.0/8
+        if ((v4 & 0xFF000000u) == 0x0A000000u) return true;
+        // 172.16.0.0/12
+        if ((v4 & 0xFFF00000u) == 0xAC100000u) return true;
+        // 192.168.0.0/16
+        if ((v4 & 0xFFFF0000u) == 0xC0A80000u) return true;
+        // 169.254.0.0/16（链路本地）
+        if ((v4 & 0xFFFF0000u) == 0xA9FE0000u) return true;
+        return false;
+    }
+    if (addr.is_v6()) {
+        const auto v6 = addr.to_v6();
+        return v6.is_link_local();
+    }
+    return false;
+}
+
+} // namespace
 
 // ============================================================
 // 构造 / 析构
@@ -286,6 +321,16 @@ boost::asio::awaitable<Result<void>> NetworkManager::establishUdpChannel(
     NEVO_LOG_INFO("network", "NAT type detected: {}", natTypeToString(nat_type));
 
     // ------------------------------------------------------------------
+    // 本机 / 局域网服务器：UDP 打洞没有意义（回环或私有地址不存在 NAT），
+    // 而且双栈 UDP socket 向 IPv4 端点发送会直接失败（WSAEADDRNOTAVAIL），
+    // 所以直接走 TCP 语音隧道，保证联调时语音通道可用。
+    // ------------------------------------------------------------------
+    if (isLocalEndpoint(config_.voice_server_endpoint)) {
+        NEVO_LOG_INFO("network", "Voice server is local, using TCP voice tunnel");
+        co_return co_await fallbackToTcpTunnel();
+    }
+
+    // ------------------------------------------------------------------
     // 阶段 2：根据 NAT 类型选择穿透策略
     // ------------------------------------------------------------------
     switch (nat_type) {
@@ -404,6 +449,22 @@ boost::asio::awaitable<Result<void>> NetworkManager::establishUdpChannel(
 boost::asio::awaitable<Result<void>> NetworkManager::stunProbe()
 {
     NEVO_LOG_INFO("network", "Starting STUN probe...");
+
+    // ------------------------------------------------------------------
+    // 本机 / 局域网服务器不需要 NAT 穿透：直接视为开放网络，跳过 STUN。
+    // 否则在没有外网（DNS 解析不到 STUN 主机）的环境里，探测要等到超时，
+    // 整个 connect() 会被拖住，客户端拿不到 Connected 状态。
+    // ------------------------------------------------------------------
+    if (isLocalEndpoint(config_.voice_server_endpoint)) {
+        NEVO_LOG_INFO("network",
+                      "Voice server {}:{} is local, skipping STUN probe (NAT type=Open)",
+                      config_.voice_server_endpoint.address().to_string(),
+                      config_.voice_server_endpoint.port());
+        nat_info_ = NatInfo{};
+        nat_info_.type = NatType::Open;
+        nat_info_.udp_reachable = true;
+        co_return Ok();
+    }
 
     // 至少需要一个 STUN 服务器配置
     if (config_.stun_servers.empty()) {
@@ -588,12 +649,17 @@ boost::asio::awaitable<Result<void>> NetworkManager::sendControl(
                            "TCP not connected");
     }
 
-    // 序列化 ControlMessage 为裸 Protobuf 载荷
-    // TcpConnection::asyncSend() 负责帧头封装，此处只传裸载荷避免双重封装
-    const size_t payload_size = message.ByteSizeLong();
-    std::vector<uint8_t> payload(payload_size);
-    if (!message.SerializeToArray(payload.data(), static_cast<int>(payload_size))) {
-        NEVO_LOG_ERROR("network", "Failed to serialize control message");
+    // 序列化为服务端期望的自定义线格式载荷（与 Python 客户端一致）：
+    //   [4B LE case_value][4B LE inner_len][inner TLV]
+    // TcpConnection::asyncSend() 只负责帧头封装，此处传完整载荷避免双重封装
+    std::vector<uint8_t> payload =
+        encodeClientControlPayload(message, static_cast<uint32_t>(type));
+    if (payload.empty()) {
+        // 少量类型只在 core 的编码器里有实现，兜底走一次
+        payload = encodeCustomWirePayload(message);
+    }
+    if (payload.empty()) {
+        NEVO_LOG_ERROR("network", "Failed to encode control message to custom wire format");
         co_return Err<void>(ResultCode::Unknown, "Serialization failed");
     }
 
@@ -920,7 +986,8 @@ void NetworkManager::handleTcpMessage(std::vector<uint8_t> data,
                                        uint32_t msg_type,
                                        uint32_t request_id)
 {
-    // TcpConnection::asyncReadLoop 已剥离帧头，data 为裸 Protobuf 载荷
+    // TcpConnection::asyncReadLoop 已剥离帧头；载荷可能是服务端的
+    // 自定义线格式（兼容 Python 客户端），也可能是裸 Protobuf
     // msg_type 和 request_id 已从帧头中解析并传递
 
     // 检查是否为 TCP 语音帧
@@ -929,10 +996,24 @@ void NetworkManager::handleTcpMessage(std::vector<uint8_t> data,
         return;
     }
 
-    // 控制消息：直接反序列化 Protobuf 载荷
+    // 控制消息：先按服务端下发格式解析，其次试 core 的通用自定义线格式，
+    // 最后回落裸 Protobuf
     control::ControlMessage message;
-    if (!message.ParseFromArray(data.data(), static_cast<int>(data.size()))) {
-        NEVO_LOG_WARN("network", "Failed to parse control message payload");
+    bool parsed = false;
+    if (auto decoded = decodeServerControlPayload(data.data(),
+                                                  static_cast<uint32_t>(data.size()))) {
+        message = std::move(*decoded);
+        parsed = true;
+    } else if (auto legacy = decodeCustomWirePayload(data.data(),
+                                                     static_cast<uint32_t>(data.size()))) {
+        message = std::move(*legacy);
+        parsed = true;
+    } else if (message.ParseFromArray(data.data(), static_cast<int>(data.size()))) {
+        parsed = true;
+    }
+    if (!parsed) {
+        NEVO_LOG_WARN("network", "Failed to parse control message payload ({} bytes)",
+                      data.size());
         return;
     }
 

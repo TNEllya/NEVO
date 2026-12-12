@@ -24,6 +24,10 @@ class NevoPreferences(private val context: Context) {
         val KEY_PTT_ENABLED = booleanPreferencesKey("ptt_enabled")
         val KEY_VAD_SENSITIVITY = intPreferencesKey("vad_sensitivity")
         val KEY_NOISE_SUPPRESSION_LEVEL = intPreferencesKey("noise_suppression_level")
+        // 只收录我的声音（目标说话人）：开关与 192 维声纹嵌入。
+        // 嵌入用逗号分隔的定点小数存字符串，避免二进制 blob 的兼容问题。
+        val KEY_TARGET_SPEAKER_ENABLED = booleanPreferencesKey("target_speaker_enabled")
+        val KEY_TARGET_SPEAKER_EMBEDDING = stringPreferencesKey("target_speaker_embedding")
         val KEY_LAST_CONNECTED_HOST = stringPreferencesKey("last_connected_host")
         val KEY_LAST_CONNECTED_PORT = intPreferencesKey("last_connected_port")
         val KEY_LAST_USERNAME = stringPreferencesKey("last_username")
@@ -60,6 +64,21 @@ class NevoPreferences(private val context: Context) {
 
     val noiseSuppressionLevel: Flow<Int> = context.dataStore.data.map { preferences ->
         preferences[KEY_NOISE_SUPPRESSION_LEVEL] ?: 1
+    }
+
+    val targetSpeakerEnabled: Flow<Boolean> = context.dataStore.data.map { preferences ->
+        preferences[KEY_TARGET_SPEAKER_ENABLED] ?: false
+    }
+
+    /** 192 维声纹嵌入；没录过就是 null。存的是逗号分隔的小数。 */
+    val targetSpeakerEmbedding: Flow<FloatArray?> = context.dataStore.data.map { preferences ->
+        val raw = preferences[KEY_TARGET_SPEAKER_EMBEDDING]
+        if (raw.isNullOrBlank()) {
+            null
+        } else {
+            val values = raw.split(',').mapNotNull { it.trim().toFloatOrNull() }
+            if (values.isEmpty()) null else values.toFloatArray()
+        }
     }
 
     val lastConnectedHost: Flow<String> = context.dataStore.data.map { preferences ->
@@ -101,6 +120,26 @@ class NevoPreferences(private val context: Context) {
     suspend fun setNoiseSuppressionLevel(level: Int) {
         context.dataStore.edit { preferences ->
             preferences[KEY_NOISE_SUPPRESSION_LEVEL] = level.coerceIn(0, 3)
+        }
+    }
+
+    suspend fun setTargetSpeakerEnabled(enabled: Boolean) {
+        context.dataStore.edit { preferences ->
+            preferences[KEY_TARGET_SPEAKER_ENABLED] = enabled
+        }
+    }
+
+    /** 传 null 或空数组表示清除声纹。 */
+    suspend fun setTargetSpeakerEmbedding(embedding: FloatArray?) {
+        context.dataStore.edit { preferences ->
+            if (embedding == null || embedding.isEmpty()) {
+                preferences.remove(KEY_TARGET_SPEAKER_EMBEDDING)
+            } else {
+                // 定点小数 + Locale.US：某些地区把小数点写成逗号，会和分隔符打架。
+                preferences[KEY_TARGET_SPEAKER_EMBEDDING] = embedding.joinToString(",") { value ->
+                    String.format(java.util.Locale.US, "%.6f", value)
+                }
+            }
         }
     }
 

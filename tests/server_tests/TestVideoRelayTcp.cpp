@@ -65,11 +65,13 @@ std::vector<uint8_t> buildVideoPacket(VoiceCrypto& crypto,
                                       uint32_t sequence,
                                       const std::vector<uint8_t>& payload,
                                       bool tcp_tunnel,
-                                      bool omit_sender_id = false) {
+                                      bool omit_sender_id = false,
+                                      uint64_t call_id = 0) {
     video::VideoPacketHeader header;
     header.set_sequence_number(sequence);
     header.set_sender_id(omit_sender_id ? 0 : sender_id.value);
     header.set_channel_id(channel_id.value);
+    header.set_call_id(call_id);
     header.set_timestamp(123456);
     header.set_frame_type(0);          // key frame
     header.set_fragment_index(0);
@@ -102,7 +104,8 @@ bool parseAndDecrypt(VoiceCrypto& crypto,
                      const std::vector<uint8_t>& packet,
                      std::vector<uint8_t>& out_plaintext,
                      uint64_t* out_sender_id = nullptr,
-                     uint64_t* out_channel_id = nullptr) {
+                     uint64_t* out_channel_id = nullptr,
+                     uint64_t* out_call_id = nullptr) {
     if (packet.size() < 2) return false;
     uint16_t header_size = static_cast<uint16_t>(packet[0] |
                                                  (packet[1] << 8));
@@ -129,6 +132,7 @@ bool parseAndDecrypt(VoiceCrypto& crypto,
     out_plaintext = std::move(*decrypted);
     if (out_sender_id) *out_sender_id = header.sender_id();
     if (out_channel_id) *out_channel_id = header.channel_id();
+    if (out_call_id) *out_call_id = header.call_id();
     return true;
 }
 
@@ -424,6 +428,91 @@ TEST_F(VideoRelayTcpTest, UdpFallbackWorksWithoutTcpSession) {
     std::vector<uint8_t> plaintext;
     ASSERT_TRUE(parseAndDecrypt(rx_b, udp_packet, plaintext));
     EXPECT_EQ(plaintext, payload);
+}
+
+// ============================================================
+// 1v1 视频通话：call_id 媒体隔离
+// ============================================================
+
+TEST_F(VideoRelayTcpTest, CallIdOnlyDeliversToRegisteredParticipants) {
+    // A/B/C 同频道；只有 A/B 是 call=777 的参与者。
+    relay_->addClientMapping(user_c_, makeEndpoint(41061), lobby_id_);
+    tcp_enabled_ = {user_a_, user_b_, user_c_};
+    relay_->registerCallParticipant(777, user_a_);
+    relay_->registerCallParticipant(777, user_b_);
+
+    VoiceCrypto crypto_a = makeCrypto(user_a_);
+    const std::vector<uint8_t> payload = {0x11, 0x22, 0x33};
+    auto packet = buildVideoPacket(crypto_a, user_a_, lobby_id_, 60, payload,
+                                   true, false, 777);
+
+    boost::asio::ip::udp::endpoint dummy_endpoint;
+    relay_->handleVideoPacket(packet.data(), static_cast<uint32_t>(packet.size()),
+                              dummy_endpoint, user_a_);
+
+    EXPECT_EQ(tcpDeliveryCount(user_b_), 1u);
+    EXPECT_EQ(tcpDeliveryCount(user_c_), 0u);
+
+    VoiceCrypto rx_b = makeCrypto(user_b_);
+    std::vector<uint8_t> plaintext;
+    uint64_t call_id = 0;
+    ASSERT_TRUE(parseAndDecrypt(rx_b, lastTcpPayload(user_b_), plaintext,
+                                nullptr, nullptr, &call_id));
+    EXPECT_EQ(plaintext, payload);
+    EXPECT_EQ(call_id, 777u);
+}
+
+TEST_F(VideoRelayTcpTest, CallIdPacketFromNonParticipantIsDropped) {
+    tcp_enabled_ = {user_b_};
+    relay_->registerCallParticipant(888, user_b_);
+
+    VoiceCrypto crypto_a = makeCrypto(user_a_);
+    const std::vector<uint8_t> payload = {0xDE, 0xAD};
+    auto packet = buildVideoPacket(crypto_a, user_a_, lobby_id_, 61, payload,
+                                   true, false, 888);
+
+    boost::asio::ip::udp::endpoint dummy_endpoint;
+    relay_->handleVideoPacket(packet.data(), static_cast<uint32_t>(packet.size()),
+                              dummy_endpoint, user_a_);
+
+    EXPECT_EQ(tcpDeliveryCount(user_b_), 0u);
+    EXPECT_GE(relay_->packetsDropped(), 1u);
+}
+
+TEST_F(VideoRelayTcpTest, CallIdZeroStillBroadcastsWithinChannel) {
+    // 回归：call_id == 0 必须保持原有频道广播语义。
+    ASSERT_TRUE(channel_mgr_->moveUserToChannel(user_c_, lobby_id_).ok());
+    tcp_enabled_ = {user_b_, user_c_};
+
+    VoiceCrypto crypto_a = makeCrypto(user_a_);
+    const std::vector<uint8_t> payload = {0x01, 0x02, 0x03};
+    auto packet = buildVideoPacket(crypto_a, user_a_, lobby_id_, 62, payload,
+                                   true, false, /*call_id=*/0);
+
+    boost::asio::ip::udp::endpoint dummy_endpoint;
+    relay_->handleVideoPacket(packet.data(), static_cast<uint32_t>(packet.size()),
+                              dummy_endpoint, user_a_);
+
+    EXPECT_EQ(tcpDeliveryCount(user_b_), 1u);
+    EXPECT_EQ(tcpDeliveryCount(user_c_), 1u);
+}
+
+TEST_F(VideoRelayTcpTest, CallIdAllowsCrossChannelDelivery) {
+    // 1v1 媒体按 call 路由，不依赖同频道：A(Lobby) 与 C(RoomB) 可互发。
+    tcp_enabled_ = {user_c_};
+    relay_->registerCallParticipant(999, user_a_);
+    relay_->registerCallParticipant(999, user_c_);
+
+    VoiceCrypto crypto_a = makeCrypto(user_a_);
+    const std::vector<uint8_t> payload = {0xCA, 0xFE};
+    auto packet = buildVideoPacket(crypto_a, user_a_, lobby_id_, 63, payload,
+                                   true, false, 999);
+
+    boost::asio::ip::udp::endpoint dummy_endpoint;
+    relay_->handleVideoPacket(packet.data(), static_cast<uint32_t>(packet.size()),
+                              dummy_endpoint, user_a_);
+
+    EXPECT_EQ(tcpDeliveryCount(user_c_), 1u);
 }
 
 }  // namespace
